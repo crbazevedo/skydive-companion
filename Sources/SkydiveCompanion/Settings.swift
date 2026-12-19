@@ -22,7 +22,8 @@ enum Pref {
             "idleFinal": 2.6,
             "replyGap": 3.0,
             "defaultLanguage": "en",
-            "languageMode": "auto",        // auto | english | portuguese (new boxes)
+            "languageMode": "auto",
+            "autoNewReplyAfter": 0.0,      // seconds of quiet after which typing starts a new reply; 0 = off        // auto | english | portuguese (new boxes)
             "kokoroPython": NSHomeDirectory() + "/Documents/Skydive/kokoro-tts-test/bin/python3",
             "kokoroVoice": "af_heart",
             "kokoroMaxWait": 3.0,

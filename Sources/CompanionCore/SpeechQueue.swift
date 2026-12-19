@@ -13,6 +13,10 @@ public final class SpeechItem {
     public let text: String
     public let language: SpeechLanguage
     public weak var owner: SpeechItemOwner?
+    /// Engine to use if it can (keeps one voice for a whole reply); nil means normal order.
+    public var preferredEngine: String?
+    /// Which reply this chunk belongs to ("box:reply"); empty for samples.
+    public var replyKey = ""
     public internal(set) var engineName = ""
     public internal(set) var attempts: [String] = []
 
@@ -67,6 +71,13 @@ public final class SpeechQueue: SpeechEngineSink {
     public var isIdle: Bool { current == nil && pending.isEmpty }
 
     public func enqueue(_ item: SpeechItem) {
+        // While paused, a new reply wins: older replies' pending audio is dropped (their text
+        // stays in their boxes), and the new reply waits for Resume.
+        if paused, !item.replyKey.isEmpty,
+           !(pending + (current.map { [$0] } ?? [])).contains(where: { $0.replyKey == item.replyKey }) {
+            let key = item.replyKey
+            cancel(reason: "superseded-while-paused") { !$0.replyKey.isEmpty && $0.replyKey != key }
+        }
         pending.append(item)
         log.log("enqueue", ["id": item.id, "box": item.boxID, "queued": pending.count])
         pump()
@@ -131,7 +142,11 @@ public final class SpeechQueue: SpeechEngineSink {
     }
 
     private func engine(for item: SpeechItem) -> SpeechEngine? {
-        engines.first { !item.attempts.contains($0.name) && $0.canSpeak(item) }
+        if let p = item.preferredEngine,
+           let e = engines.first(where: { $0.name == p && !item.attempts.contains($0.name) && $0.canSpeak(item) }) {
+            return e
+        }
+        return engines.first { !item.attempts.contains($0.name) && $0.canSpeak(item) }
     }
 
     private func start(_ item: SpeechItem) {

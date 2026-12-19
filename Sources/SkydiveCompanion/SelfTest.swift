@@ -104,7 +104,8 @@ final class SelfTest {
     private func resetAll() async {
         if app.queue.paused { app.queue.resume() }
         if app.queue.muted { app.queue.setMuted(false) }
-        for b in app.boxes {
+        app.closeAllNotes(nil)
+        for b in app.boxes where !b.isNote {
             if b.tracker.muted { b.tracker.setMuted(false) }
             b.clearText()
             b.tracker.releaseStop()
@@ -120,7 +121,9 @@ final class SelfTest {
     private func runAll() async {
         // Kokoro runs last: it switches English to Kokoro for the rest of the process.
         let all = ["stream", "pause-phrase", "edit-queued", "edit-spoken", "stop", "mute", "clear",
-                   "pause", "boxes", "markdown", "portuguese", "layout", "voices", "kokoro"]
+                   "pause", "boxes", "markdown", "portuguese", "layout", "voices",
+                   "newreply", "note", "shortlang", "highlight", "pausenew", "kokoro"]
+        // "kokoro-wait" is run alone (it needs Kokoro still loading), so it isn't part of "all".
         let list = scenarios.contains("all") ? all : scenarios
         box1 = app.newBox(nil)
         await sleep(0.6)
@@ -130,6 +133,7 @@ final class SelfTest {
             print("— \(s)")
             switch s {
             case "kokoro": await kokoroScenario()
+            case "kokoro-wait": await kokoroWaitScenario()
             case "stream": await stream(runs: 3, label: "stream")
             case "pause-phrase": await pausePhrase()
             case "edit-queued": await editQueued()
@@ -143,6 +147,11 @@ final class SelfTest {
             case "portuguese": await portugueseScenario()
             case "layout": await layoutScenario()
             case "voices": await voicesScenario()
+            case "newreply": await newReplyScenario()
+            case "note": await noteScenario()
+            case "shortlang": await shortLanguageScenario()
+            case "highlight": await highlightScenario()
+            case "pausenew": await pauseNewReplyScenario()
             default: print("unknown scenario \(s)")
             }
             await resetAll()
@@ -216,11 +225,17 @@ final class SelfTest {
     }
 
     private func editQueued() async {
+        // When Kokoro is the chosen voice, wait for it, so the scenario covers its synthesis delay.
+        if app.kokoroPhase == .loading { _ = await waitFor(30) { self.app.kokoroPhase != .loading } }
         let m = log.mark
         let first = "First, this sentence keeps the voice busy for a few seconds while typing continues."
         await type(box1, first + " ", cps: 60)
         await type(box1, "Second has a tpyo. ", cps: 60)
-        let firstSpeaking = app.queue.current?.text == first && app.queue.currentStarted
+        // Kokoro may still be synthesizing the first sentence when typing finishes.
+        let firstSpeaking = await waitFor(5) {
+            self.app.queue.current?.text == first && self.app.queue.currentStarted
+        }
+        let typoPending = app.queue.pending.map(\.text) == ["Second has a tpyo."]
         let queuedBefore = box1.tracker.queuedCount
         await backspace(box1, 6)
         await type(box1, "typo. ", cps: 40)
@@ -229,7 +244,10 @@ final class SelfTest {
         check("edit-queued", "typo fixed before it was heard: corrected text spoken, typo never",
               got == [first, "Second has a typo."], "\(got)")
         check("edit-queued", "correction happened while the first sentence was audible and the typo was queued",
-              firstSpeaking && queuedBefore == 1, "first speaking=\(firstSpeaking) queued=\(queuedBefore)")
+              firstSpeaking && typoPending && queuedBefore == 1, "typo pending=\(typoPending) first speaking=\(firstSpeaking) queued=\(queuedBefore)")
+        let engines = Set(events("start", since: m).compactMap { $0.string("engine") })
+        log.log("edit-queued-engines", ["engines": engines.sorted().joined(separator: ","), "kokoro": "\(app.kokoroPhase)"])
+        print("INFO  [edit-queued] voices used: \(engines.sorted().joined(separator: ", ")); Kokoro \(app.kokoroPhase)")
         let cancels = events("cancel", since: m).filter { $0.string("reason") == "edited" }
         check("edit-queued", "queued typo chunk was cancelled, not spoken",
               cancels.contains { ($0.string("text") ?? "").contains("tpyo") && $0.string("was") == "queued" })
@@ -478,7 +496,7 @@ final class SelfTest {
         let m = log.mark
         if let i = langPT { NSApp.sendAction(i.action!, to: i.target, from: i) }
         await sleep(0.2)
-        let ptTitle = button?.title ?? ""
+        let ptTitle = box1.header.voiceTitle
         await type(box1, "Forced language check. ")
         await waitIdle()
         let lang = events("speak", since: m).first?.string("lang")
@@ -486,7 +504,7 @@ final class SelfTest {
               box1.tracker.languageMode == .portuguese && ptTitle == "PT" && lang == "pt", "button \(ptTitle), spoken as \(lang ?? "?")")
         if let i = langAuto { NSApp.sendAction(i.action!, to: i.target, from: i) }
         await sleep(0.2)
-        check("voices", "back to Auto", box1.tracker.languageMode == .auto && button?.title == "Auto", button?.title ?? "")
+        check("voices", "back to Auto", box1.tracker.languageMode == .auto && box1.header.voiceTitle == "Auto", box1.header.voiceTitle)
         // Leave the user's saved preference exactly as it was.
         if let v = savedLanguagePref { Pref.d.set(v, forKey: "languageMode") } else { Pref.d.removeObject(forKey: "languageMode") }
 
@@ -514,6 +532,167 @@ final class SelfTest {
         metrics["voice_en_candidates_top"] = VoiceCatalog.candidates(.english).prefix(6).map(VoiceCatalog.label)
     }
 
+    /// New Reply (header button) and the opt-in automatic new reply.
+    private func newReplyScenario() async {
+        guard let button = findButton(in: box1.panel.contentView, labelPrefix: "New reply") else {
+            check("newreply", "header has the New Reply button", false, "missing"); return
+        }
+        check("newreply", "header has the New Reply button", true)
+        let m = log.mark
+        let first = "This first reply is speaking when New Reply is pressed. And this sentence was still queued. "
+        await type(box1, first, cps: 80)
+        await waitFor(5) { self.app.queue.currentStarted }
+        await sleep(0.3)
+        let t = log.now
+        button.performClick(nil)
+        let c = events("cancel", since: m).first { $0.string("was") == "speaking" }
+        check("newreply", "New Reply stops speech at once and empties the box",
+              c != nil && (c.map { $0.t - t } ?? 9) < 0.15 && box1.textView.string.isEmpty,
+              c.map { "\(ms($0.t - t)) ms" } ?? "no cancel")
+        check("newreply", "the old text is kept in Earlier Replies", app.history.entries.first?.text == first,
+              app.history.entries.first.map { ReplyHistory.title($0.text) } ?? "empty")
+        check("newreply", "keyboard focus stays in the box", box1.panel.firstResponder === box1.textView)
+        await type(box1, "Second reply speaks normally. ")
+        await waitIdle()
+        check("newreply", "only the new reply is spoken afterwards",
+              started(since: m) == ["This first reply is speaking when New Reply is pressed.", "Second reply speaks normally."],
+              "\(started(since: m))")
+
+        // Opt-in: typing again after a quiet period starts a new reply by itself.
+        // The user's own saved value (object(forKey:) would also return the registered default).
+        let saved = Pref.d.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "local.skydive.companion")?["autoNewReplyAfter"]
+        Pref.d.set(1.5, forKey: "autoNewReplyAfter")
+        defer { if let saved { Pref.d.set(saved, forKey: "autoNewReplyAfter") } else { Pref.d.removeObject(forKey: "autoNewReplyAfter") } }
+        box1.startNewReply(reason: "test")
+        await type(box1, "Typed without a pause. ")
+        await type(box1, "Still the same reply. ")
+        check("newreply", "auto: typing without a pause stays in the same reply",
+              box1.textView.string == "Typed without a pause. Still the same reply. ", box1.textView.string)
+        await waitIdle()
+        await sleep(1.8)
+        await type(box1, "After the pause. ")
+        check("newreply", "auto: typing after the pause starts a new reply",
+              box1.textView.string == "After the pause. " && app.history.entries.first?.text == "Typed without a pause. Still the same reply. ",
+              box1.textView.string)
+        await waitIdle()
+    }
+
+    /// Keep as Note: the text moves to a muted note behind the box; the box starts fresh.
+    private func noteScenario() async {
+        guard let pin = findButton(in: box1.panel.contentView, labelPrefix: "Keep as note") else {
+            check("note", "header has the Keep as Note button", false, "missing"); return
+        }
+        let m = log.mark
+        let text = "This answer should stay visible as a note. It keeps going for a while. "
+        await type(box1, text, cps: 80)
+        await waitFor(5) { self.app.queue.currentStarted }
+        pin.performClick(nil)
+        await sleep(0.3)
+        let notes = app.boxes.filter { $0.isNote }
+        let note = notes.last
+        check("note", "a note box holds the text", notes.count == 1 && note?.textView.string == text, "\(notes.count) notes")
+        check("note", "the note is muted and shows no speech controls",
+              note.map { $0.tracker.muted && $0.header.voiceButton.isHidden && $0.header.stopButton.isHidden } ?? false)
+        // Front-to-back window numbers of this app (NSApp.orderedWindows leaves panels out).
+        let order = (NSWindow.windowNumbers(options: []) ?? []).map { $0.intValue }
+        let iBox = order.firstIndex(of: box1.panel.windowNumber) ?? -1
+        let iNote = note.flatMap { order.firstIndex(of: $0.panel.windowNumber) } ?? -1
+        check("note", "the note sits behind the box", iBox >= 0 && iNote > iBox, "box at \(iBox), note at \(iNote)")
+        check("note", "the box is empty, keeps focus, and its speech stopped",
+              box1.textView.string.isEmpty && box1.panel.firstResponder === box1.textView
+                && events("cancel", since: m).contains { $0.string("was") == "speaking" })
+        await type(box1, "The box keeps working after the note. ")
+        await waitIdle()
+        check("note", "nothing in the note is spoken", started(since: m).last == "The box keeps working after the note.",
+              "\(started(since: m))")
+        let item = NSMenuItem()
+        item.representedObject = text
+        app.openEarlierReply(item)
+        await sleep(0.2)
+        check("note", "an earlier reply opens as a note", app.boxes.filter { $0.isNote }.count == 2)
+        app.closeAllNotes(nil)
+        await sleep(0.3)
+        check("note", "Close All Notes closes only the notes",
+              !app.boxes.contains { $0.isNote } && app.boxes.contains { $0 === box1 })
+    }
+
+    /// Short chunks ("Sim.", "Ok.") take their language from the words around them, and one
+    /// reply keeps one voice per language.
+    private func shortLanguageScenario() async {
+        let m0 = log.mark
+        await type(box1, "Yes. ")
+        await waitIdle()
+        check("shortlang", "\"Yes.\" is English", events("speak", since: m0).first?.string("lang") == "en")
+        box1.startNewReply(reason: "test")
+        let m = log.mark
+        await type(box1, "Sim. Vou verificar os arquivos agora e já volto com o resultado. ")
+        await waitIdle()
+        let speaks = events("speak", since: m)
+        check("shortlang", "\"Sim.\" after an English reply is spoken as Portuguese",
+              speaks.compactMap { $0.string("lang") } == ["pt", "pt"],
+              speaks.map { "\($0.string("lang") ?? "?"):\($0.string("text") ?? "")" }.joined(separator: " | "))
+        check("shortlang", "the same voice for the whole reply", Set(speaks.compactMap { $0.string("engine") }).count == 1)
+        box1.startNewReply(reason: "test")
+        let m2 = log.mark
+        await type(box1, "Ok. ")
+        await waitIdle()
+        check("shortlang", "an ambiguous \"Ok.\" opening the next reply keeps Portuguese",
+              events("speak", since: m2).first?.string("lang") == "pt")
+    }
+
+    /// The highlight follows the sentence being spoken, even when typing has stopped.
+    private func highlightScenario() async {
+        // English (first English voice), then Portuguese (Faber), as in the first real use.
+        for lines in [["The first line is spoken first.", "The second line follows it.", "The third line ends the test."],
+                      ["Olá, amigo.", "Esta é a segunda frase em português.", "E esta é a terceira frase."]] {
+            box1.startNewReply(reason: "test")
+            await type(box1, lines.joined(separator: "\n") + "\n", cps: 120)
+            var ys: [CGFloat] = []
+            for line in lines {
+                await waitFor(10) { self.box1.tracker.speakingSegment?.item.text == line }
+                await sleep(0.15)
+                let r = box1.highlightRects
+                ys.append(r.first?.minY ?? -1)
+                let voice = box1.tracker.speakingSegment.map { app.voiceLabel(for: $0.item) } ?? "?"
+                check("highlight", "highlight is on \"\(line)\" while it is spoken", !r.isEmpty && (ys.count < 2 || ys[ys.count - 1] > ys[ys.count - 2]),
+                      (r.first.map { "y \(Int($0.minY)), \(r.count) rect(s)" } ?? "none") + ", \(voice)")
+            }
+            await waitIdle()
+            check("highlight", "highlight disappears when speech ends", box1.highlightRects.isEmpty)
+        }
+    }
+
+    /// While paused, a new reply in another box drops the old reply's pending audio (its text
+    /// stays), and the new reply waits for Resume.
+    private func pauseNewReplyScenario() async {
+        let box2 = app.newBox(nil)
+        await sleep(0.4)
+        let m = log.mark
+        let old = "This older reply is paused in the middle of a long sentence. Its second sentence never plays. "
+        await type(box1, old, cps: 80)
+        await waitFor(5) { self.app.queue.currentStarted }
+        app.queue.pause()
+        await type(box2, "The new reply waits for Resume. ")
+        await sleep(0.3)
+        check("pausenew", "old reply's audio dropped; its text stays in its box",
+              app.queue.current == nil && box1.textView.string == old && box1.tracker.queuedCount == 0,
+              "pending \(app.queue.pending.map(\.text))")
+        check("pausenew", "the new reply waits while paused", app.queue.paused && events("start", since: m).count == 1)
+        app.queue.resume()
+        await waitIdle()
+        let got = started(since: m)
+        check("pausenew", "after Resume only the new reply is spoken",
+              got == ["This older reply is paused in the middle of a long sentence.", "The new reply waits for Resume."], "\(got)")
+        box2.panel.performClose(nil)
+    }
+
+    private func findButton(in view: NSView?, labelPrefix: String) -> NSButton? {
+        guard let view else { return nil }
+        if let b = view as? NSButton, (b.accessibilityLabel() ?? "").hasPrefix(labelPrefix) { return b }
+        for sub in view.subviews { if let b = findButton(in: sub, labelPrefix: labelPrefix) { return b } }
+        return nil
+    }
+
     private func findButton(in view: NSView?, label: String) -> NSButton? {
         guard let view else { return nil }
         if let b = view as? NSButton, b.accessibilityLabel() == label { return b }
@@ -523,6 +702,47 @@ final class SelfTest {
 
     private func allItems(_ menu: NSMenu) -> [NSMenuItem] {
         menu.items.flatMap { [$0] + ($0.submenu.map(allItems) ?? []) }
+    }
+
+    /// While Kokoro loads: the labels say so, and the English sample waits for Kokoro instead of
+    /// playing another voice; once ready, it plays once, with Kokoro, and the labels update.
+    private func kokoroWaitScenario() async {
+        if app.kokoro == nil { app.enableKokoro() } // no prompt in the test; the user's setting is not changed
+        guard let k = app.kokoro else { check("kokoro-wait", "engine enabled", false); return }
+        let loading = app.kokoroPhase == .loading
+        check("kokoro-wait", "precondition: Kokoro is still loading when the scenario starts", loading, "\(app.kokoroPhase)")
+        guard loading else { return }
+        let m = log.mark
+        await sleep(0.3)
+        let pillLoading = box1.header.pill.label.stringValue
+        let summaryLoading = app.voiceSummary(short: true)
+        check("kokoro-wait", "status says Kokoro is loading and which voice stands in",
+              summaryLoading.contains("Kokoro loading…") && summaryLoading.contains("until ready"), "summary \"\(summaryLoading)\"; pill \"\(pillLoading)\"")
+        check("kokoro-wait", "box status capsule shows the loading notice", pillLoading.contains("Kokoro loading"), "pill \"\(pillLoading)\"")
+
+        let item = NSMenuItem(title: "Hear English", action: nil, keyEquivalent: "")
+        item.representedObject = BoxChoice("en", box1)
+        app.hearSample(item)
+        await sleep(0.5)
+        let waited = events("sample-waits-for-kokoro", since: m).count == 1
+        let early = events("speak", since: m).filter { ($0.string("text") ?? "").hasPrefix("Hello. This is the English voice") }
+        check("kokoro-wait", "English sample asked while loading waits (nothing spoken yet)",
+              waited && early.isEmpty && app.queue.isIdle, "waits event \(waited); spoken \(early.count)")
+
+        let tWait = log.now
+        let ready = await waitFor(60) { k.state == .ready || { if case .failed = k.state { return true }; return false }() }
+        check("kokoro-wait", "Kokoro became ready", ready && k.state == .ready, "\(k.statusText); waited \(ms(log.now - tWait)) ms")
+        guard k.state == .ready else { return }
+        await waitIdle()
+        let samples = events("speak", since: m).filter { ($0.string("text") ?? "").hasPrefix("Hello. This is the English voice") }
+        check("kokoro-wait", "sample played once, with Kokoro, after it was ready",
+              samples.count == 1 && samples.first?.string("engine") == "Kokoro",
+              samples.map { $0.string("engine") ?? "?" }.joined(separator: ","))
+        await sleep(0.3)
+        let summaryReady = app.voiceSummary(short: true)
+        let pillReady = box1.header.pill.label.stringValue
+        check("kokoro-wait", "loading notice is gone once ready",
+              !summaryReady.contains("loading") && !pillReady.contains("loading"), "summary \"\(summaryReady)\"; pill \"\(pillReady)\"")
     }
 
     private func kokoroScenario() async {

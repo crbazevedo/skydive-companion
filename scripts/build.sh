@@ -8,7 +8,7 @@ swift build -c release --product SkydiveCompanion
 swift build -c release --product CompanionChecks
 BIN="$(swift build -c release --show-bin-path)"
 
-APP="build/Skydive Companion.app"
+APP="${APP_DIR:-build}/Skydive Companion.app"  # APP_DIR=build-test keeps a running copy in build/ untouched
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/SkydiveCompanion" "$APP/Contents/MacOS/SkydiveCompanion"
@@ -19,3 +19,10 @@ codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "note: ad-hoc codesign 
 
 echo "Built: $PWD/$APP"
 echo "Logic checks: $BIN/CompanionChecks"
+
+# A copy that is already running keeps running the OLD build, and `open` only brings it forward.
+running=$(pgrep -f "Skydive Companion.app/Contents/MacOS/SkydiveCompanion" | tr '\n' ' ' || true)
+if [ -n "$running" ]; then
+    echo "Note: Skydive Companion is already running (PID $running) with an older build."
+    echo "      Quit it (⌘Q) and open it again to use this build."
+fi

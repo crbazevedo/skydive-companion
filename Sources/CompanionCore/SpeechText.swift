@@ -100,19 +100,57 @@ public enum LanguageMode: String, CaseIterable {
 }
 
 /// On-device language guess (NaturalLanguage framework), restricted to English/Portuguese.
+///
+/// Order for a chunk: statistics when it is long enough; for short chunks ("Sim.", "Ok."),
+/// Portuguese-only letters, then a small list of unambiguous short words, then the text that
+/// follows it in the box (`context`), then the language of the previous chunk or reply.
 public enum LanguageGuess {
-    public static func guess(_ text: String, previous: SpeechLanguage) -> SpeechLanguage {
+    /// Words that only occur in one of the two languages (ambiguous ones such as "no", "do",
+    /// "as", "a", "e", "me", "ok" are left out on purpose).
+    static let portugueseWords: Set<String> = [
+        "sim", "não", "nao", "olá", "ola", "oi", "obrigado", "obrigada", "valeu", "claro", "certo",
+        "beleza", "pronto", "feito", "isso", "isto", "exato", "exatamente", "perfeito", "ótimo", "otimo",
+        "tudo", "bem", "bom", "boa", "agora", "já", "também", "tambem", "então", "entao", "aqui", "vamos",
+        "vou", "posso", "pode", "está", "esta", "tá", "estou", "entendi", "combinado", "verdade", "nada",
+        "ainda", "depois", "antes", "sempre", "nunca", "talvez", "legal", "muito", "que", "para", "pra",
+        "com", "uma", "um", "mas", "porque", "por", "eu", "você", "voce", "ele", "ela", "nós", "esse",
+        "essa", "este", "foi", "ser", "ter", "tem", "fazer", "feita", "obrigadão", "desculpe", "desculpa",
+    ]
+    static let englishWords: Set<String> = [
+        "yes", "yeah", "yep", "nope", "sure", "okay", "done", "right", "great", "thanks", "thank",
+        "hello", "hi", "hey", "got", "it", "fine", "good", "cool", "perfect", "the", "and", "you",
+        "is", "are", "this", "that", "with", "for", "of", "to", "will", "can", "i", "here", "now",
+        "ready", "let", "sorry", "please", "what", "why", "how", "when", "where", "all", "set",
+    ]
+    static let portugueseLetters = CharacterSet(charactersIn: "ãõçÃÕÇáâêíóôúÁÂÊÍÓÔÚ")
+
+    public static func guess(_ text: String, context: String? = nil, previous: SpeechLanguage) -> SpeechLanguage {
         let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
-        if letters < 12 {
-            // Too short for statistics; Portuguese-only letters are still a strong hint.
-            return text.rangeOfCharacter(from: CharacterSet(charactersIn: "ãõçÃÕÇáâêíóôúÁÂÊÍÓÔÚ")) != nil ? .portuguese : previous
+        if letters >= 12, let l = statistical(text) { return l }
+        if letters < 12, text.rangeOfCharacter(from: portugueseLetters) != nil { return .portuguese }
+        if let l = wordVote(text) { return l }
+        if let c = context?.prefix(240), c.unicodeScalars.filter({ CharacterSet.letters.contains($0) }).count >= 12 {
+            return guess(String(c), context: nil, previous: previous)
         }
+        return previous
+    }
+
+    static func statistical(_ text: String) -> SpeechLanguage? {
         let r = NLLanguageRecognizer()
         r.languageConstraints = [.english, .portuguese]
         r.processString(text)
         let h = r.languageHypotheses(withMaximum: 2)
         if (h[.english] ?? 0) >= 0.7 { return .english }
         if (h[.portuguese] ?? 0) >= 0.7 { return .portuguese }
-        return previous
+        return nil
+    }
+
+    static func wordVote(_ text: String) -> SpeechLanguage? {
+        let words = text.lowercased().split { !$0.isLetter }.map(String.init)
+        let pt = words.filter { portugueseWords.contains($0) }.count
+        let en = words.filter { englishWords.contains($0) }.count
+        if pt > en { return .portuguese }
+        if en > pt { return .english }
+        return nil
     }
 }

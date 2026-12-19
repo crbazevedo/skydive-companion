@@ -39,6 +39,11 @@ public final class ReplyTracker: SpeechItemOwner {
     public private(set) var stoppedReply = false
     public private(set) var muted = false
     public private(set) var lastEditTime: TimeInterval = -1_000
+    /// Engine that started each language in the current reply. The rest of the reply keeps
+    /// it, so a voice that finishes loading mid-reply doesn't switch voices half-way.
+    public private(set) var replyEngines: [SpeechLanguage: String] = [:]
+    /// Counts replies in this box (a new one after clearing, or after a typing pause).
+    public private(set) var replyNumber = 0
     /// Start of IME marked text; never committed while composing.
     public var markedLocation: Int?
 
@@ -77,6 +82,16 @@ public final class ReplyTracker: SpeechItemOwner {
         if stoppedReply && gap >= replyGap {
             stoppedReply = false
             log.log("stop-released", ["box": boxID, "why": "reply-gap"])
+        }
+        if gap >= replyGap && segments.isEmpty && !replyEngines.isEmpty {
+            replyEngines.removeAll() // typing resumed after a pause with nothing left to say: a new reply
+            replyNumber += 1
+        } else if gap >= replyGap && queue.paused && !segments.isEmpty {
+            // Speech is paused and typing resumes after a pause: a new reply in this box. Its first
+            // chunk drops the older reply's pending audio (see SpeechQueue.enqueue).
+            replyEngines.removeAll()
+            replyNumber += 1
+            log.log("new-reply-while-paused", ["box": boxID])
         }
 
         var rollback: Int?
@@ -186,19 +201,23 @@ public final class ReplyTracker: SpeechItemOwner {
             log.log("skip", ["box": boxID, "reason": why, "text": spoken, "range": range])
             return
         }
-        let lang = language(for: spoken)
+        let end = NSMaxRange(ch.range)
+        let context = limit > end ? text.substring(with: NSRange(location: end, length: min(240, limit - end))) : nil
+        let lang = language(for: spoken, context: context)
         let item = SpeechItem(id: queue.makeID(), boxID: boxID, text: spoken, language: lang, owner: self)
+        item.preferredEngine = replyEngines[lang]
+        item.replyKey = "\(boxID):\(replyNumber)"
         segments.append(Segment(item: item, range: ch.range, speaking: false))
         log.log("commit", ["box": boxID, "id": item.id, "reason": ch.reason, "text": spoken, "range": range, "lang": lang.rawValue])
         queue.enqueue(item)
     }
 
-    func language(for s: String) -> SpeechLanguage {
+    func language(for s: String, context: String?) -> SpeechLanguage {
         switch languageMode {
         case .english: return .english
         case .portuguese: return .portuguese
         case .auto:
-            let l = LanguageGuess.guess(s, previous: lastLanguage)
+            let l = LanguageGuess.guess(s, context: context, previous: lastLanguage)
             lastLanguage = l
             return l
         }
@@ -211,7 +230,9 @@ public final class ReplyTracker: SpeechItemOwner {
         queue.cancel(reason: reason) { $0.boxID == self.boxID }
         committedEnd = 0
         stoppedReply = false
-        lastLanguage = defaultLanguage
+        replyEngines.removeAll()
+        replyNumber += 1
+        // lastLanguage is kept: a short first chunk of the next reply ("Ok.") follows this one.
         log.log("reset", ["box": boxID, "reason": reason])
         delegate?.trackerDidChange(self)
     }
@@ -249,6 +270,13 @@ public final class ReplyTracker: SpeechItemOwner {
 
     public func speechItemStarted(_ item: SpeechItem) {
         if let i = segments.firstIndex(where: { $0.item.id == item.id }) { segments[i].speaking = true }
+        if replyEngines[item.language] == nil, !item.engineName.isEmpty {
+            replyEngines[item.language] = item.engineName
+            for seg in segments where !seg.speaking && seg.item.language == item.language && seg.item.preferredEngine == nil {
+                seg.item.preferredEngine = item.engineName
+            }
+            log.log("reply-voice", ["box": boxID, "lang": item.language.rawValue, "engine": item.engineName])
+        }
         delegate?.trackerDidChange(self)
     }
 

@@ -15,6 +15,7 @@ final class FakeEngine: SpeechEngine {
     weak var sink: SpeechEngineSink?
     var supports: (SpeechItem) -> Bool = { _ in true }
     var failNext = false
+    var deferStart = false
     var current: SpeechItem?
     var started: [String] = []
     var stops = 0
@@ -25,6 +26,10 @@ final class FakeEngine: SpeechEngine {
     func speak(_ item: SpeechItem) {
         if failNext { failNext = false; sink?.engineDidFail(self, itemID: item.id, reason: "test"); return }
         current = item
+        if !deferStart { signalStart() }
+    }
+    func signalStart() {
+        guard let item = current else { return }
         started.append(item.text)
         sink?.engineDidStart(self, itemID: item.id)
     }
@@ -146,6 +151,33 @@ do {
     doc.pause(0.5)
     e.finishAll()
     check("second sentence after pause, in order", e.started == ["Hello, friend.", "This is a live speech test."], "\(e.started)")
+}
+
+// Reproduce both sides of the engine start callback without real-time sleeps.
+for editBeforeStart in [true, false] {
+    let (q, e, docs) = makeWorld()
+    let doc = docs[0]
+    let first = "First, this sentence keeps the voice busy for a few seconds while typing continues."
+    e.deferStart = true
+    doc.type(first + " Second has a tpyo. ", dt: 1.0 / 60)
+    let original = q.current?.id
+    check("during synthesis both sentences count as queued",
+          q.current?.text == first && !q.currentStarted && doc.tracker.queuedCount == 2
+          && q.pending.map(\.text) == ["Second has a tpyo."])
+    e.deferStart = false
+    if !editBeforeStart {
+        e.signalStart()
+        check("after start only the typo is queued", q.currentStarted && doc.tracker.queuedCount == 1
+              && q.pending.map(\.text) == ["Second has a tpyo."])
+    }
+    doc.backspace(6)
+    doc.type("typo. ", dt: 1.0 / 40)
+    check("edit preserves first item and replaces only the typo (before start: \(editBeforeStart))",
+          q.current?.id == original && e.stops == 0 && q.pending.map(\.text) == ["Second has a typo."])
+    if editBeforeStart { e.signalStart() }
+    e.finishAll()
+    check("exact speech order (before start: \(editBeforeStart))",
+          q.isIdle && e.started == [first, "Second has a typo."])
 }
 
 // MARK: Edit of queued (not yet heard) text
@@ -287,6 +319,141 @@ do {
     d[0].type(" then continues. ")
     e.finishAll()
     check("typing pause speaks whole words, continuation follows", e.started == ["This sentence pauses in the middle", "and then continues."], "\(e.started)")
+}
+
+// MARK: Short chunks: language from words, context and the previous reply
+do {
+    check("short: 'Sim.' is Portuguese even after English", LanguageGuess.guess("Sim.", previous: .english) == .portuguese)
+    check("short: 'Yes.' is English even after Portuguese", LanguageGuess.guess("Yes.", previous: .portuguese) == .english)
+    check("short: ambiguous 'Ok.' follows the previous language", LanguageGuess.guess("Ok.", previous: .portuguese) == .portuguese)
+    check("short: ambiguous 'Ok.' uses the text that follows",
+          LanguageGuess.guess("Ok.", context: " Vou verificar o arquivo agora mesmo para você.", previous: .english) == .portuguese)
+    check("short: 'Done.' is English", LanguageGuess.guess("Done.", previous: .portuguese) == .english)
+
+    let (_, e, d) = makeWorld()
+    var langs: [String] = []
+    let probe = EventLog(); _ = probe
+    d[0].tracker.languageMode = .auto
+    d[0].type("Sim. ")
+    d[0].type("Vou verificar isso agora mesmo para você. ")
+    langs = d[0].tracker.segments.map { $0.item.language.rawValue }
+    e.finishAll()
+    check("reply 'Sim. Vou verificar…' is all Portuguese", langs == ["pt", "pt"], "\(langs)")
+    d[0].clear()
+    d[0].type("Ok. ")
+    let afterClear = d[0].tracker.segments.first?.item.language
+    e.finishAll()
+    check("after a Portuguese reply, a new short 'Ok.' stays Portuguese", afterClear == .portuguese, "\(String(describing: afterClear))")
+}
+
+// MARK: One voice per reply (no switch when a voice finishes loading mid-reply)
+do {
+    let k = FakeEngine("Kokoro")
+    let m = FakeEngine("macOS")
+    var kokoroReady = false
+    k.supports = { _ in kokoroReady }
+    let log = EventLog()
+    let q = SpeechQueue(engines: [k, m], log: log)
+    keepAlive.append(q)
+    let t = ReplyTracker(boxID: 1, queue: q)
+    t.languageMode = .english
+    let doc = Doc(t)
+    doc.type("First sentence starts while Kokoro loads. Second sentence is already queued. ")
+    kokoroReady = true
+    m.finish()
+    doc.type("Third arrives after Kokoro is ready. ")
+    m.finishAll()
+    check("a reply that started on the fallback voice keeps it to the end",
+          k.started.isEmpty && m.started.count == 3, "Kokoro: \(k.started) macOS: \(m.started)")
+    doc.clear()
+    doc.type("A new reply uses Kokoro. ")
+    check("the next reply uses the chosen voice", k.started == ["A new reply uses Kokoro."], "\(k.started)")
+    k.finishAll()
+    clockNow += 5
+    kokoroReady = false
+    doc.type("After a pause, a new reply may fall back again. ")
+    check("new reply after a pause picks the voice afresh", m.started.last == "After a pause, a new reply may fall back again.", "\(m.started)")
+    m.finishAll()
+}
+
+// MARK: Reply history and new-reply rule
+do {
+    var h = ReplyHistory()
+    check("history ignores blank text", !h.archive("  \n ") && h.entries.isEmpty)
+    h.archive("First reply.")
+    h.archive("First reply.")
+    h.archive("## Second\nbody")
+    check("history keeps newest first, no duplicate in a row", h.entries.map(\.text) == ["## Second\nbody", "First reply."], "\(h.entries.map(\.text))")
+    check("history title strips Markdown", ReplyHistory.title("## Second\nbody") == "Second.", ReplyHistory.title("## Second\nbody"))
+    h.limit = 3
+    for i in 0..<5 { h.archive("r\(i)") }
+    check("history is capped", h.entries.count == 3 && h.entries.first?.text == "r4")
+
+    check("new reply: off by default (threshold 0)", !NewReplyPolicy.startsNewReply(threshold: 0, secondsSinceEdit: 99, textLength: 10, insertionAt: 10, composing: false))
+    check("new reply: typing at the end after the quiet period", NewReplyPolicy.startsNewReply(threshold: 10, secondsSinceEdit: 12, textLength: 10, insertionAt: 10, composing: false))
+    check("new reply: not before the quiet period", !NewReplyPolicy.startsNewReply(threshold: 10, secondsSinceEdit: 4, textLength: 10, insertionAt: 10, composing: false))
+    check("new reply: not for an edit inside the text", !NewReplyPolicy.startsNewReply(threshold: 10, secondsSinceEdit: 60, textLength: 10, insertionAt: 3, composing: false))
+    check("new reply: not while an input method is composing", !NewReplyPolicy.startsNewReply(threshold: 10, secondsSinceEdit: 60, textLength: 10, insertionAt: 10, composing: true))
+    check("new reply: not in an empty box", !NewReplyPolicy.startsNewReply(threshold: 10, secondsSinceEdit: 60, textLength: 0, insertionAt: 0, composing: false))
+}
+
+// MARK: Pause: a new reply wins
+do {
+    // New reply in another box while paused.
+    let (q, e, d) = makeWorld(boxes: 2)
+    d[0].type("Old reply first sentence. Old reply second sentence. ")
+    q.pause()
+    let oldText = d[0].s as String
+    d[1].type("New reply in box two. ")
+    check("paused + new reply in another box: old reply's audio is dropped",
+          q.current == nil && q.pending.map(\.text) == ["New reply in box two."] && e.stops >= 1, "\(q.pending.map(\.text))")
+    check("…old reply's text and box stay", d[0].s as String == oldText && d[0].tracker.segments.isEmpty)
+    check("…new reply waits for Resume", q.paused && e.current == nil)
+    q.resume(); e.finishAll()
+    check("…after Resume only the new reply is spoken",
+          e.started == ["Old reply first sentence.", "New reply in box two."], "\(e.started)") // first was already audible before Pause
+}
+do {
+    // Same box, new reply typed below after a pause, while paused.
+    let (q, e, d) = makeWorld(boxes: 1)
+    d[0].type("Old reply first sentence. Old reply second sentence. ")
+    q.pause(); d[0].pause(4)
+    d[0].type("\nNew reply typed below. ")
+    q.resume(); e.finishAll()
+    check("paused + new reply typed below in the same box: only the new reply follows",
+          e.started == ["Old reply first sentence.", "New reply typed below."], "\(e.started)")
+}
+do {
+    // Same reply continuing while paused (no typing pause): nothing is dropped.
+    let (q, e, d) = makeWorld(boxes: 1)
+    d[0].type("First sentence. ")
+    q.pause()
+    d[0].type("Second sentence of the same reply. ")
+    q.resume(); e.finishAll()
+    check("paused + the same reply keeps arriving: nothing dropped",
+          e.started == ["First sentence.", "Second sentence of the same reply."], "\(e.started)")
+}
+do {
+    // Not paused: replies in two boxes keep their order (unchanged).
+    let (_, e, d) = makeWorld(boxes: 2)
+    d[0].type("Box one speaks first. Box one again. ")
+    d[1].type("Box two waits. ")
+    e.finishAll()
+    check("not paused: boxes keep commit order (unchanged)",
+          e.started == ["Box one speaks first.", "Box one again.", "Box two waits."], "\(e.started)")
+}
+
+// MARK: Diagnostic log redaction
+do {
+    let path = NSTemporaryDirectory() + "eventlog-redact-\(ProcessInfo.processInfo.processIdentifier).jsonl"
+    let l = EventLog()
+    l.redactsText = true
+    l.open(path: path)
+    l.log("speak", ["text": "Olá, amigo. Segredo do usuário.", "box": 1])
+    l.close()
+    let out = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+    try? FileManager.default.removeItem(atPath: path)
+    check("diagnostic log keeps timings but not reply text", out.contains("\"<31 chars>\"") && !out.contains("Segredo") && out.contains("\"box\":1"), out)
 }
 
 print("\n\(passes) passed, \(failures) failed")
