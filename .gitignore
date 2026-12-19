@@ -1,0 +1,30 @@
+# Build output
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+DerivedData/
+
+# Logs and test reports
+*.jsonl
+*.log
+skydive-report*.json
+
+# Local Python environments, caches and downloaded models (Kokoro lives outside this repo)
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pt
+*.onnx
+*.safetensors
+.cache/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.p12
+
+# macOS
+.DS_Store
