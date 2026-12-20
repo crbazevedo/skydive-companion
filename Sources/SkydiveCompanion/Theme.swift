@@ -25,6 +25,13 @@ enum Theme {
         return NSRect(x: anchor.minX, y: anchor.maxY - height, width: anchor.width, height: height)
     }
 
+    // Clamp the actual window after the cascade offset, preserving its size.
+    // If it is larger than the screen, keep the header and left edge reachable.
+    static func noteOrigin(frame: NSRect, visible: NSRect) -> NSPoint {
+        NSPoint(x: max(visible.minX, min(frame.minX, visible.maxX - frame.width)),
+                y: min(visible.maxY - frame.height, max(frame.minY, visible.minY)))
+    }
+
     // Colors
     static var accent: NSColor { .controlAccentColor }
     static let highlightAlpha: CGFloat = 0.22

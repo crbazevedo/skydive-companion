@@ -220,5 +220,17 @@ for (panelHeight, expanded, expected) in [(44, 320, 320), (44, 44, 160), (240, 2
             && note.maxY == source.maxY && note.width == source.width, "\(note)")
 }
 
+let visible = NSRect(x: -1440, y: 45, width: 1440, height: 855)
+for height in [45, 340] {
+    let anchor = NSRect(x: visible.minX + 12, y: visible.minY + 12, width: 480, height: CGFloat(height))
+    for step in [CGFloat(24), 72, 120] {
+        var note = Theme.noteFrame(anchor: anchor, contentHeight: 340).offsetBy(dx: -step, dy: -step)
+        note.origin = Theme.noteOrigin(frame: note, visible: visible)
+        check("bottom-left note stays visible (\(height) pt, offset \(step))", visible.contains(note), "\(note)")
+    }
+}
+let interior = NSRect(x: -920, y: 250, width: 480, height: 340)
+check("interior note keeps cascade", Theme.noteOrigin(frame: interior, visible: visible) == interior.origin, "")
+
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

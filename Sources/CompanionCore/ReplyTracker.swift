@@ -271,6 +271,7 @@ public final class ReplyTracker: SpeechItemOwner {
 
     public func setMuted(_ m: Bool) {
         guard m != muted else { return }
+        if !m { skipPendingText() }
         muted = m
         log.log(m ? "mute-box" : "unmute-box", ["box": boxID])
         if m {

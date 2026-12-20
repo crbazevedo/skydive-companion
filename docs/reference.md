@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-These notes cover several builds on 19 December 2026. References to the current build,
+These notes cover several builds, including tests on 19 December 2026. References to the current build,
 installed voices, timings and paths describe the machine and run in each entry.
 Later checks supersede earlier open questions. See the README for the latest summary.
 
@@ -87,7 +87,7 @@ screen corner, shown on all Spaces, or hidden with ⌃⌥⌘B. Box positions are
   Skydive once its palette is known.
 - Status colors: gray idle/typing, blue queued, green speaking, yellow paused, orange stopped, red
   muted, purple Kokoro loading, teal note.
-- No app icon yet (the Dock and Finder show the generic icon).
+- The build generates a Companion icon for Finder and the Dock.
 
 ## Speech rules (what gets spoken, and when)
 
@@ -111,6 +111,8 @@ screen corner, shown on all Spaces, or hidden with ⌃⌥⌘B. Box positions are
 
   The new reply stays paused until you press Resume. More text of the *same* reply arriving while
   paused is kept. Without a pause, boxes keep their commit order.
+  A fenced code block with letters in another box can supersede paused audio
+  even if the block itself produces no speech.
 - **Edits:** text already handed off is never committed again, so fixing a typo in an earlier sentence
   does not repeat it. If the edit touches a chunk that is queued but not yet audible, that chunk is
   cancelled and re-chunked, so the corrected version is spoken. Audio already heard can't be taken
@@ -202,6 +204,47 @@ Kokoro chunk isn't ready within 3 s, that chunk uses the macOS voice instead.
 
 ## What was tested
 
+### Local changes since the integrated run
+
+**188/188 headless checks** (106 logic, 55 offscreen layout, 27 menu and test checks).
+The previous headless snapshot was 164/164 (96, 48, 20). Speech and focus activation
+are simulated. These are local runs, not CI.
+
+- Before the fixes, retiring a simulated engine while it spoke A started prepared B
+  on the retiring engine and left C waiting. Muted fragments replayed after unmute
+  in all four combinations of per-box/global mute and paused/running playback.
+  After the fixes B and C drained on the replacement engine and muted text stayed
+  visible without replay. New speech still worked.
+- The pause test now checks both waits and matching playback events through both
+  finishes. The old interrupted sequence would fail the new check.
+- Note placement now accounts for the screen's visible area after the cascade offset.
+  Geometry checks cover compact and expanded boxes near the lower-left edge.
+
+### Follow-up QA
+
+A separate release build passed 81/81 assertions across 19 scenarios. Both
+sentences finished in the stricter pause test. Manual checks covered switching
+voices with prepared audio, mute, pinning near the screen edge and stopping
+a waiting Kokoro sample. Switching voices interrupted the current item.
+Pinned notes remained on screen but could overlap. Playback was checked
+through engine events, without acoustic recording.
+
+### Integrated QA before those changes
+
+**81/81 assertions across 19 scenarios** in a separate QA build. Both corrected-edit
+sentences started with Kokoro. The pause scenario needs qualification. Skydive clicked
+Pause in the QA box around 02:40:30 UTC. An extra pause was logged during the second
+sentence, the idle wait expired and the reset cancelled playback. The old check only
+compared starts for playback order. Completion was inconclusive in that run.
+
+**9/9 in a separate run** (7 Kokoro startup and 2 pause checks). Both sentences
+finished in order with a single pause and resume and no cancellation. The pin was
+also checked manually in expanded and compact boxes. After moving the original
+box, both notes were readable and neither generated speech events. Playback evidence
+comes from engine events, without an independent acoustic recording.
+
+### Earlier results
+
 **Full in-app self-test before the queued-edit timing fix (19 Dec 2026, volume 0.05): 79 passed, 1 failed.**
 
 - Highlight: passed in English (Kokoro af_heart, the saved choice) and in Portuguese (Faber), y 12 → 42 → 72,
@@ -275,7 +318,7 @@ Findings, checked without opening the app:
   verified the Portuguese highlight with Faber.
 
 The earlier notes report 58/58 logic checks and passing layout and menu checks.
-See the [verification summary](../README.md#verification) for the later counts.
+See the [verification summary](../README.md#test-history) for the later counts.
 
 More observations from the same real use (older copy), reproduced with the older and the current
 logic code (fake voices, no app):
@@ -423,16 +466,10 @@ a 420 pt box.
 - Manual hover and first-click checks passed for the following controls:
   - play/pause, stop, mute/unmute;
   - language, New Reply, options (⋯), close.
-- **The pin button's effect was not confirmed.** It highlighted on hover and was clicked twice. The box
-  stayed in front, and "Keep Boxes on Top" was checked at the end. The pin is **Keep as Note** (⇧⌘K),
-  not "keep on top":
-  - with text, it moves the text to a note placed 24 pt down-left and *behind* the box, then empties
-    the box;
-  - with an empty box, it only beeps.
-
-  A note hidden behind the box is easy to miss. The box staying in front and "Keep Boxes on Top" are
-  expected either way (that setting is separate). Next time: type a line, click the pin once, then
-  move the box to see the note. The pin icon may suggest "pin on top"; worth reconsidering in design. Focus return, the
+- **Keep as Note** (⇧⌘K) was confirmed in later QA. It creates a muted note
+  behind the original box and clears the box. The down-left offset is limited at
+  screen edges. An empty box beeps. Move the original box to see the note.
+  "Keep Boxes on Top" is a separate setting. Focus return, the
   highlight in both languages and "new reply wins" were seen working in one real session (see "What was
   tested").
 - The box must have keyboard focus to receive text. If another box or app takes focus, typing goes
@@ -452,5 +489,5 @@ a 420 pt box.
   ones, would need a download.
 - Global shortcuts (⌃⌥⌘ …) are registered but were not exercised by the self-test.
 - Latency is engine-reported (`didStart`), not measured acoustically; tests ran at volume 0.05.
-- No app icon yet: Finder and the Dock show the generic macOS app icon.
+- Older builds used the generic macOS app icon.
 - Ad-hoc signed local build; not notarized.

@@ -125,13 +125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func disableKokoro() {
-        guard kokoro != nil else { return }
-        // Whatever Kokoro is playing is cut off; queued text moves to the macOS voice.
-        queue.cancel(reason: "engine-changed") { $0.engineName == "Kokoro" }
-        queue.resolveSample(ready: false)
-        kokoro?.shutdown()
+        guard let old = kokoro else { return }
+        queue.retire(old)
+        old.shutdown()
         kokoro = nil
-        queue.engines = [native, legacy]
     }
 
     /// The voice speaking `item`, and why it isn't Kokoro when Kokoro was chosen.
@@ -171,6 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         f.origin.x -= step
         f.origin.y -= step
         let note = BoxController(number: boxCounter, app: self, frame: f, isNote: true, noteText: text)
+        if let visible = (box.panel.screen ?? NSScreen.main)?.visibleFrame {
+            note.panel.setFrameOrigin(Theme.noteOrigin(frame: note.panel.frame, visible: visible))
+        }
         boxes.append(note)
         note.panel.order(.below, relativeTo: box.panel.windowNumber)
         scheduleRefresh()

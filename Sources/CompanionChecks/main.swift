@@ -21,7 +21,8 @@ final class FakeEngine: SpeechEngine {
     var stops = 0
     init(_ name: String) { self.name = name }
     func canSpeak(_ item: SpeechItem) -> Bool { supports(item) }
-    func prepare(_ item: SpeechItem) {}
+    var prepared = Set<Int>()
+    func prepare(_ item: SpeechItem) { prepared.insert(item.id) }
     func discard(itemID: Int) {}
     func speak(_ item: SpeechItem) {
         if failNext { failNext = false; sink?.engineDidFail(self, itemID: item.id, reason: "test"); return }
@@ -547,6 +548,52 @@ for action in ["ready", "stop-all", "mute-all", "close", "replace", "failure", "
     q.resolveSample(ready: true)
     e.finishAll()
     check("deferred sample: \(action)", e.started == expected && e.stops == 0, "\(e.started)")
+}
+
+// Retiring a voice must not start prepared audio on the player about to shut down.
+do {
+    let (q, old, docs) = makeWorld()
+    let next = FakeEngine("replacement")
+    q.engines = [old, next]
+    q.lookahead = 1
+    docs[0].type("First sentence. Prepared sentence. Last sentence. ")
+    check("A speaking, only B prepared, C waiting",
+          q.currentStarted && old.started == ["First sentence."] && q.pending.count == 2 &&
+          old.prepared == [q.pending[0].id])
+    q.retire(old)
+    old.stop() // shutdown has no completion callback
+    next.finishAll()
+    check("retiring A routes B and C to replacement and drains queue",
+          old.started == ["First sentence."] && next.started == ["Prepared sentence.", "Last sentence."] && q.isIdle,
+          "old=\(old.started) next=\(next.started) current=\(q.current?.text ?? "-")")
+}
+
+for global in [false, true] {
+    for paused in [false, true] {
+        let (q, e, docs) = makeWorld(boxes: 2)
+        let d = docs[0]
+        func mute(_ value: Bool) {
+            if global { q.setMuted(value) } else { d.tracker.setMuted(value) }
+        }
+        if paused { q.pause() }
+        mute(true)
+        d.type("informação privada")
+        if global { docs[1].type("second private fragment") }
+        mute(false)
+        d.pause(3)
+        docs[1].tracker.idleTick()
+        if paused { q.resume() }
+        e.finishAll()
+        let label = "global=\(global) paused=\(paused)"
+        check("no muted tail after unmute \(label)", q.isIdle && e.started.isEmpty,
+              "started=\(e.started)")
+        d.type(" Public sentence. ")
+        e.finishAll()
+        check("visible text survives and new speech works \(label)",
+              d.s as String == "informação privada Public sentence. " &&
+              (!global || docs[1].s as String == "second private fragment") &&
+              e.started.last == "Public sentence.")
+    }
 }
 
 // MARK: Diagnostic log redaction

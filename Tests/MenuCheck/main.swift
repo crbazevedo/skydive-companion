@@ -103,5 +103,22 @@ for starts in [[], ["macOS", "macOS"], ["Kokoro", "macOS"], ["Kokoro"]] {
           !SelfTest.usedKokoroForBothSentences(starts))
 }
 
+// Event sequences from the isolated pause and the interrupted full run.
+let firstPart = [("start", 2), ("pause", 2), ("resume", 2), ("finish", 2), ("start", 3)]
+func pauseResult(_ tail: [(String, Int)], began: Bool = true, drained: Bool = true) -> Bool {
+    let log = EventLog()
+    log.keepInMemory = true
+    for (kind, id) in firstPart + tail { log.log(kind, ["id": id]) }
+    return SelfTest.completedPause(log.events, began: began, drained: drained)
+}
+let done = [("finish", 3)]
+check("pause requires two matching finishes", pauseResult(done))
+check("interrupted second start is inconclusive", !pauseResult([("pause", 3)], drained: false))
+check("a missing finish cannot pass", !pauseResult([]))
+check("a duplicate finish cannot pass", !pauseResult([("finish", 2)]))
+check("cancellation invalidates pause", !pauseResult([("cancel", 3)] + done))
+check("a start timeout cannot pass", !pauseResult(done, began: false))
+check("an idle timeout cannot pass", !pauseResult(done, drained: false))
+
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

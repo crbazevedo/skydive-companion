@@ -351,22 +351,34 @@ final class SelfTest {
               got == ["This sentence will be cleared while it is speaking.", "Fresh start after clearing."], "\(got)")
     }
 
+    nonisolated static func completedPause(_ events: [EventLog.Event], began: Bool, drained: Bool) -> Bool {
+        guard began, drained else { return false }
+        let playback = events.filter { ["start", "pause", "resume", "finish", "cancel", "engine-fail"].contains($0.kind) }
+        guard playback.map(\.kind) == ["start", "pause", "resume", "finish", "start", "finish"],
+              let first = playback[0].int("id"), let second = playback[4].int("id"), first != second else { return false }
+        return playback.compactMap { $0.int("id") } == [first, first, first, first, second, second]
+    }
+
     private func pauseScenario() async {
         let m = log.mark
         let first = "Pausing in the middle of this sentence should resume without repeating it."
         await type(box1, first + " Then the next one follows. ", cps: 80)
-        await waitFor(5) { self.app.queue.currentStarted }
+        let began = await waitFor(5) { self.app.queue.currentStarted }
         await sleep(0.8)
         let tP = log.now
         app.togglePause(nil)
         await sleep(1.5)
         let during = log.since(m).filter { ($0.kind == "start" || $0.kind == "finish") && $0.t > tP }
         app.togglePause(nil)
-        await waitIdle()
+        let drained = await waitIdle()
         let got = started(since: m)
-        check("pause", "nothing advances while paused", during.isEmpty, "\(during.map { $0.kind })")
-        check("pause", "resume continues the same sentence (no repeat), then the queue continues",
-              got == [first, "Then the next one follows."], "\(got)")
+        let trace = Array(log.since(m))
+        check("pause", "first sentence starts and nothing advances while paused",
+              began && during.isEmpty, "began=\(began) during=\(during.map { $0.kind })")
+        check("pause", "both sentences finish in order without cancellation or timeout",
+              got == [first, "Then the next one follows."] &&
+              SelfTest.completedPause(trace, began: began, drained: drained),
+              "starts=\(got) drained=\(drained) finishes=\(events("finish", since: m).compactMap { $0.int("id") })")
         if let s = events("start", since: m).first, let f = events("finish", since: m).first {
             metrics["pause_first_sentence_wall_time_ms"] = ms(f.t - s.t)
         }

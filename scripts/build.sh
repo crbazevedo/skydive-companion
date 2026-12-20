@@ -14,6 +14,21 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/SkydiveCompanion" "$APP/Contents/MacOS/SkydiveCompanion"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/kokoro_helper.py "$APP/Contents/Resources/kokoro_helper.py"
+# Generate the Finder and Dock icon from the same artwork as the README.
+icons="$(mktemp -d)/Companion.iconset"
+mkdir "$icons"
+for size in 16 32 128 256 512; do
+    for scale in 1 2; do
+        suffix=""
+        if [ "$scale" = 2 ]; then suffix="@2x"; fi
+        pixels=$((size * scale))
+        sips -z "$pixels" "$pixels" docs/assets/Companion-icon.png \
+            --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
+    done
+done
+iconutil -c icns "$icons" -o "$APP/Contents/Resources/Companion.icns"
+rm -rf "$icons"
+rmdir "$(dirname "$icons")"
 # Local ad-hoc signature so macOS treats the bundle consistently. Not notarized.
 codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "note: ad-hoc codesign skipped"
 

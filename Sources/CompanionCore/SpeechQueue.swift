@@ -140,10 +140,21 @@ public final class SpeechQueue: SpeechEngineSink {
         onChange?()
     }
 
+    public func retire(_ engine: SpeechEngine) {
+        // cancel() pumps synchronously. Never give prepared audio back to a retiring player.
+        engines.removeAll { $0 === engine }
+        resolveSample(ready: false)
+        if currentEngine === engine, let active = current {
+            cancel(reason: "engine-changed") { $0 === active }
+        }
+    }
+
     public func cancelAll(reason: String) { cancel(reason: reason) { _ in true } }
 
     public func setMuted(_ m: Bool) {
         guard m != muted else { return }
+        // The idle timer can still hold text that never reached the queue.
+        if !m { for tracker in trackers.allObjects { tracker.skipPendingText() } }
         muted = m
         log.log(m ? "mute-all" : "unmute-all")
         if m { cancelAll(reason: "mute-all") } else { onChange?() }
