@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 414" width="880" height="414" role="img" aria-labelledby="title desc">
+  <title id="title">From typing to speech on the Mac</title>
+  <desc id="desc">Skydive or a person focuses a box and types. Each box tracks edits and prepares phrases. One shared queue selects macOS voices or the optional local Kokoro process. Playback start highlights the phrase in its box.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7Z" fill="#415877"/></marker>
+    <marker id="feedback" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7Z" fill="#1461b6"/></marker>
+    <style>
+      text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;fill:#172e48;font-size:17px}
+      .title{font-size:21px;font-weight:700}
+      .label{font-size:14px;font-weight:700;letter-spacing:1.1px;fill:#215fa1}
+      .wire{fill:none;stroke:#415877;stroke-width:2.3;marker-end:url(#arrow)}
+      .detail{fill:#39526e}
+    </style>
+  </defs>
+  <rect width="880" height="414" rx="18" fill="#f1f6fc"/>
+  <!-- Start events travel from the engine through the queue back to the owning box. -->
+  <path d="M729 62V33H401V59" stroke="#1461b6" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#feedback)"/>
+  <rect x="430" y="15" width="269" height="34" fill="#f1f6fc"/>
+  <text x="565" y="38" text-anchor="middle" style="fill:#145cae;font-size:16px">Playback start → highlight phrase</text>
+  <!-- The editor is the only handoff. -->
+  <g transform="translate(22 62)">
+    <rect width="195" height="132" rx="13" fill="white" stroke="#b7c9df"/>
+    <text x="17" y="28" class="label">MANUAL INPUT</text>
+    <text x="17" y="59" class="title">Skydive or you</text>
+    <text x="17" y="87" class="detail">Focus a box</text>
+    <text x="17" y="110" class="detail">and type a reply.</text>
+  </g>
+  <path class="wire" d="M217 128H259"/>
+  <g transform="translate(263 62)">
+    <rect width="276" height="132" rx="13" fill="#fff" stroke="#81afe6"/>
+    <text x="18" y="28" class="label">PER BOX · SWIFT</text>
+    <text x="18" y="59" class="title">AppKit + ReplyTracker</text>
+    <text x="18" y="87" class="detail">Track edits, split phrases,</text>
+    <text x="18" y="110" class="detail">clean text and pick EN or PT.</text>
+  </g>
+  <path class="wire" d="M539 128H581"/>
+  <g transform="translate(585 62)">
+    <rect width="273" height="132" rx="13" fill="#103f7a"/>
+    <text x="18" y="28" class="label" style="fill:#a9dcff">SHARED · SWIFT</text>
+    <text x="18" y="59" class="title" style="fill:white">SpeechQueue</text>
+    <text x="18" y="87" style="fill:white">Order and cancel phrases.</text>
+    <text x="18" y="110" style="fill:white">Play one voice at a time.</text>
+  </g>
+  <!-- Alternative local speech paths. -->
+  <path class="wire" d="M730 194V222H221V247"/>
+  <path class="wire" d="M730 222V247"/>
+  <circle cx="730" cy="222" r="4" fill="#415877"/>
+  <g transform="translate(22 251)">
+    <rect width="398" height="140" rx="13" fill="#e0f5ef" stroke="#8dcaba"/>
+    <text x="19" y="29" class="label" style="fill:#126353">DEFAULT · EN / PT</text>
+    <text x="19" y="61" class="title">macOS voices</text>
+    <text x="19" y="90">AVSpeechSynthesizer → audio</text>
+    <text x="19" y="115" class="detail">Includes Faber via Piper when installed.</text>
+  </g>
+  <g transform="translate(446 251)">
+    <rect width="412" height="140" rx="13" fill="#eeeafe" stroke="#beb3ee"/>
+    <text x="19" y="29" class="label" style="fill:#6245a3">OPTIONAL · EN ONLY</text>
+    <text x="19" y="61" class="title">Kokoro-82M</text>
+    <text x="19" y="90">JSON Lines → local Python process</text>
+    <text x="19" y="115" class="detail">Cached weights → WAV → AVAudioPlayer</text>
+  </g>
+</svg>

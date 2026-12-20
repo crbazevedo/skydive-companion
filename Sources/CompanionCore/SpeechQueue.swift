@@ -13,6 +13,10 @@ public final class SpeechItem {
     public let text: String
     public let language: SpeechLanguage
     public weak var owner: SpeechItemOwner?
+    /// Engine to use if it can (keeps one voice for a whole reply); nil means normal order.
+    public var preferredEngine: String?
+    /// Which reply this chunk belongs to ("box:reply"); empty for samples.
+    public var replyKey = ""
     public internal(set) var engineName = ""
     public internal(set) var attempts: [String] = []
 
@@ -56,6 +60,10 @@ public final class SpeechQueue: SpeechEngineSink {
     public var onChange: (() -> Void)?
     public let log: EventLog
     private var nextID = 1
+    private let trackers = NSHashTable<ReplyTracker>.weakObjects()
+    private var deferredSample: SpeechItem?
+
+    func register(_ tracker: ReplyTracker) { trackers.add(tracker) }
 
     public init(engines: [SpeechEngine], log: EventLog) {
         self.engines = engines
@@ -66,7 +74,39 @@ public final class SpeechQueue: SpeechEngineSink {
     public func makeID() -> Int { defer { nextID += 1 }; return nextID }
     public var isIdle: Bool { current == nil && pending.isEmpty }
 
+    /// Only new typing takes priority. An idle timer or a correction can never win it back.
+    func prioritizePausedReply(_ tracker: ReplyTracker) {
+        let key = tracker.replyKey
+        guard paused, !muted, current?.replyKey != key,
+              !pending.contains(where: { $0.replyKey == key }) else { return }
+        // Include boxes whose text has not reached the queue yet.
+        for other in trackers.allObjects where other !== tracker {
+            other.skipPendingText()
+        }
+        if current != nil || !pending.isEmpty {
+            cancel(reason: "superseded-while-paused") { !$0.replyKey.isEmpty && $0.replyKey != key }
+        }
+    }
+
+    /// A loading sample stays outside playback but participates in the same cancellation
+    /// rules as queued audio (Stop, Mute, closing its box or requesting another sample).
+    public func requestSample(_ item: SpeechItem, waitForEngine: Bool) {
+        guard !muted else { return }
+        cancel(reason: "sample-replaced") { $0.owner == nil }
+        if waitForEngine { deferredSample = item } else { enqueue(item) }
+    }
+
+    public func resolveSample(ready: Bool) {
+        guard let item = deferredSample else { return }
+        deferredSample = nil
+        if ready { enqueue(item) }
+    }
+
     public func enqueue(_ item: SpeechItem) {
+        guard !muted else {
+            item.owner?.speechItemCancelled(item)
+            return
+        }
         pending.append(item)
         log.log("enqueue", ["id": item.id, "box": item.boxID, "queued": pending.count])
         pump()
@@ -75,6 +115,7 @@ public final class SpeechQueue: SpeechEngineSink {
     }
 
     public func cancel(reason: String, where pred: (SpeechItem) -> Bool) {
+        if let sample = deferredSample, pred(sample) { deferredSample = nil }
         var removed: [SpeechItem] = []
         pending.removeAll { item in
             if pred(item) { removed.append(item); return true }
@@ -99,10 +140,21 @@ public final class SpeechQueue: SpeechEngineSink {
         onChange?()
     }
 
+    public func retire(_ engine: SpeechEngine) {
+        // cancel() pumps synchronously. Never give prepared audio back to a retiring player.
+        engines.removeAll { $0 === engine }
+        resolveSample(ready: false)
+        if currentEngine === engine, let active = current {
+            cancel(reason: "engine-changed") { $0 === active }
+        }
+    }
+
     public func cancelAll(reason: String) { cancel(reason: reason) { _ in true } }
 
     public func setMuted(_ m: Bool) {
         guard m != muted else { return }
+        // The idle timer can still hold text that never reached the queue.
+        if !m { for tracker in trackers.allObjects { tracker.skipPendingText() } }
         muted = m
         log.log(m ? "mute-all" : "unmute-all")
         if m { cancelAll(reason: "mute-all") } else { onChange?() }
@@ -126,12 +178,16 @@ public final class SpeechQueue: SpeechEngineSink {
     }
 
     private func pump() {
-        guard current == nil, !paused, !pending.isEmpty else { return }
+        guard current == nil, !paused, !muted, !pending.isEmpty else { return }
         start(pending.removeFirst())
     }
 
     private func engine(for item: SpeechItem) -> SpeechEngine? {
-        engines.first { !item.attempts.contains($0.name) && $0.canSpeak(item) }
+        if let p = item.preferredEngine,
+           let e = engines.first(where: { $0.name == p && !item.attempts.contains($0.name) && $0.canSpeak(item) }) {
+            return e
+        }
+        return engines.first { !item.attempts.contains($0.name) && $0.canSpeak(item) }
     }
 
     private func start(_ item: SpeechItem) {

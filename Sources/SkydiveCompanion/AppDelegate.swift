@@ -3,7 +3,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import CompanionCore
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     let options = LaunchOptions(arguments: CommandLine.arguments)
     let log = EventLog.shared
     private(set) var queue: SpeechQueue!
@@ -17,6 +17,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var selfTest: SelfTest?
     private var refreshScheduled = false
     private(set) var hotKeyStatus: [String] = []
+    /// Earlier replies (all boxes, newest first). In memory only; never written to disk.
+    private(set) var history = ReplyHistory()
+    /// The app that was in front before a box took the keyboard (for "Return to Previous App").
+    let focus = FocusReturn()
+    var previousApp: NSRunningApplication? { focus.previous }
+    /// The build this process was launched from (to notice when a newer build replaced it).
+    let build = BuildInfo()
+
+    enum KokoroPhase { case off, loading, ready, failed }
+    var kokoroPhase: KokoroPhase {
+        guard let k = kokoro else { return .off }
+        switch k.state {
+        case .off: return .off
+        case .starting: return .loading
+        case .ready: return .ready
+        case .failed: return .failed
+        }
+    }
     var testMode: Bool { options.selftest != nil }
 
     // MARK: Lifecycle
@@ -38,9 +56,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if let p = options.logPath { log.open(path: p) }
         log.keepInMemory = testMode
-        queue = SpeechQueue(engines: [native, legacy], log: log)
-        queue.onChange = { [weak self] in self?.scheduleRefresh() }
+        log.log("build", ["built": BuildInfo.describe(build.launchedDate)])
+        setUpSpeechQueue()
         VoiceCatalog.startObserving { [weak self] in self?.rebuildMenus(); self?.scheduleRefresh() }
+        trackPreviousApp()
         applySpeechSettings()
         buildMainMenu()
         buildStatusItem()
@@ -76,6 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: Speech settings
 
+    /// The shared speech queue (no audio until something is spoken).
+    func setUpSpeechQueue() {
+        queue = SpeechQueue(engines: [native, legacy], log: log)
+        queue.onChange = { [weak self] in self?.scheduleRefresh() }
+    }
+
     func applySpeechSettings() {
         let mult = Pref.double("rate")
         let vol = options.volume ?? Float(Pref.double("volume"))
@@ -92,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func enableKokoro() {
         guard kokoro == nil else { return }
         let k = KokoroEngine(pythonPath: Pref.string("kokoroPython"), voice: Pref.string("kokoroVoice"), log: log)
-        k.onStateChange = { [weak self] in self?.scheduleRefresh() }
+        k.onStateChange = { [weak self] in self?.scheduleRefresh(); self?.kokoroStateChanged() }
         kokoro = k
         applySpeechSettings()
         queue.engines = [k, native, legacy]
@@ -100,20 +125,158 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func disableKokoro() {
-        guard kokoro != nil else { return }
-        // Whatever Kokoro is playing is cut off; queued text moves to the macOS voice.
-        queue.cancel(reason: "engine-changed") { $0.engineName == "Kokoro" }
-        kokoro?.shutdown()
+        guard let old = kokoro else { return }
+        queue.retire(old)
+        old.shutdown()
         kokoro = nil
-        queue.engines = [native, legacy]
     }
 
+    /// The voice speaking `item`, and why it isn't Kokoro when Kokoro was chosen.
     func voiceLabel(for item: SpeechItem) -> String {
         switch item.engineName {
         case "Kokoro": return "Kokoro \(kokoro?.voice ?? "")"
-        case "macOS": return VoiceCatalog.voice(for: item.language)?.name ?? "macOS"
+        case "macOS":
+            let name = VoiceCatalog.voice(for: item.language)?.name ?? "macOS"
+            guard item.language == .english else { return name }
+            switch kokoroPhase {
+            case .loading: return "\(name) · Kokoro loading"
+            case .failed: return "\(name) · Kokoro unavailable"
+            case .ready: return "\(name) · Kokoro from the next reply"
+            case .off: return name
+            }
         default: return item.engineName
         }
+    }
+
+    private func kokoroStateChanged() {
+        log.log("kokoro-phase", ["phase": "\(kokoroPhase)"])
+        guard kokoroPhase != .loading else { return }
+        queue.resolveSample(ready: kokoroPhase == .ready)
+    }
+
+    // MARK: Earlier replies and notes
+
+    @discardableResult
+    func archive(_ text: String) -> Bool { history.archive(text) }
+
+    /// A muted note box with `text`, placed a little below-left of `box` and behind it.
+    @discardableResult
+    func newNote(text: String, behind box: BoxController) -> BoxController {
+        boxCounter += 1
+        let step = CGFloat(boxes.filter { $0.isNote }.count % 5 + 1) * 24
+        var f = box.noteFrame
+        f.origin.x -= step
+        f.origin.y -= step
+        let note = BoxController(number: boxCounter, app: self, frame: f, isNote: true, noteText: text)
+        if let visible = (box.panel.screen ?? NSScreen.main)?.visibleFrame {
+            note.panel.setFrameOrigin(Theme.noteOrigin(frame: note.panel.frame, visible: visible))
+        }
+        boxes.append(note)
+        note.panel.order(.below, relativeTo: box.panel.windowNumber)
+        scheduleRefresh()
+        return note
+    }
+
+    @objc func openEarlierReply(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        let anchor = currentBox.flatMap { $0.isNote ? nil : $0 } ?? boxes.first { !$0.isNote } ?? newBox(nil)
+        newNote(text: text, behind: anchor).panel.orderFrontRegardless()
+    }
+
+    @objc func forgetEarlierReplies(_ sender: Any?) { history = ReplyHistory() }
+
+    @objc func closeAllNotes(_ sender: Any?) {
+        for n in boxes where n.isNote { n.panel.performClose(sender) }
+    }
+
+    @objc func newReplyCurrentBox(_ sender: Any?) { currentBox?.startNewReply(reason: "menu") }
+    @objc func keepAsNoteCurrentBox(_ sender: Any?) { currentBox?.keepAsNote() }
+
+    @objc func selectAutoNewReply(_ sender: NSMenuItem) {
+        guard let v = sender.representedObject as? Double else { return }
+        Pref.d.set(v, forKey: "autoNewReplyAfter")
+        log.log("auto-new-reply", ["after_s": v])
+    }
+
+    // MARK: Focus
+
+    private func trackPreviousApp() {
+        if let f = NSWorkspace.shared.frontmostApplication { focus.noteActivation(of: f) }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] n in
+            guard let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.focus.noteActivation(of: a)
+        }
+    }
+
+    /// Speak whatever is still pending in the current box, then give the keyboard back to the
+    /// app that was in front before (⌥⌘↩, also ⌥⌘ with the keypad Enter key). Explicit on
+    /// purpose: returning automatically after a pause could send the rest of a reply's typing
+    /// into the other app. Half a second later it checks that the companion really let go, and
+    /// says so in the box if not.
+    @objc func returnToPreviousApp(_ sender: Any?) {
+        let box = currentBox
+        box?.tracker.flushNow()
+        let target = previousApp?.localizedName ?? "none"
+        let outcome = focus.returnFocus()
+        log.log("return-focus", ["to": target, "outcome": outcome.rawValue])
+        guard outcome == .requested else {
+            NSSound.beep()
+            box?.flashStatus(outcome == .noPreviousApp ? "No previous app to return to" : "Couldn't return to \(target)")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
+            self.log.log("return-focus-check", ["still_active": NSApp.isActive, "frontmost": front])
+            if NSApp.isActive { box?.flashStatus("Still here: macOS didn't switch to \(target)") }
+        }
+    }
+
+    // MARK: Diagnostics
+
+    /// Opt-in event log for real use: timings and states, with reply text replaced by its length.
+    /// Session only; written to ~/Library/Logs/SkydiveCompanion/.
+    @objc func toggleDiagnostics(_ sender: Any?) {
+        if log.isWriting && options.logPath == nil {
+            log.log("diagnostics-stop")
+            log.close()
+            log.redactsText = false
+            return
+        }
+        guard options.logPath == nil else { return } // the self-test already writes a full log
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SkydiveCompanion")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let url = dir.appendingPathComponent("diagnostics-\(f.string(from: Date())).jsonl")
+        log.redactsText = true
+        log.open(path: url.path)
+        diagnosticsPath = url.path
+        log.log("diagnostics-start", ["built": BuildInfo.describe(build.launchedDate),
+                                      "boxes": boxes.count, "engine": Pref.string("engine")])
+    }
+
+    private(set) var diagnosticsPath: String?
+
+    /// Shown in the app and menu-bar menus: which build is running, and a warning when a newer
+    /// build has replaced it on disk (quit and reopen to use it).
+    private func buildInfoItem() -> NSMenuItem {
+        let i = NSMenuItem(title: "", action: #selector(showBuildInfo(_:)), keyEquivalent: "")
+        i.target = self
+        return i
+    }
+
+    @objc func showBuildInfo(_ sender: Any?) {
+        let a = NSAlert()
+        if let newer = build.newerBuildOnDisk {
+            a.messageText = "A newer build is on disk"
+            a.informativeText = "This copy was built \(BuildInfo.describe(build.launchedDate)). The build on disk is from \(BuildInfo.describe(newer)). Quit Skydive Companion (⌘Q) and open it again to use the new build."
+        } else {
+            a.messageText = "Skydive Companion"
+            a.informativeText = "Running the build from \(BuildInfo.describe(build.launchedDate))."
+        }
+        a.runModal()
     }
 
     // MARK: Boxes
@@ -160,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func stopCurrentBox(_ sender: Any?) { currentBox?.stopAction(sender) }
     @objc func flushCurrentBox(_ sender: Any?) { currentBox?.flushAction(sender) }
-    @objc func clearCurrentBox(_ sender: Any?) { currentBox?.clearText() }
+    @objc func clearCurrentBox(_ sender: Any?) { currentBox?.startNewReply(reason: "menu") }
     @objc func toggleMuteBox(_ sender: Any?) { currentBox?.muteAction(sender) }
     @objc func toggleCompact(_ sender: Any?) { currentBox?.compactAction(sender) }
 
@@ -190,15 +353,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: Voice choices
 
-    /// Which voice each language uses now, e.g. "EN Samantha · PT Faber".
+    /// Which voice each language uses now, e.g. "EN Kokoro af_heart · PT Faber", including
+    /// whether Kokoro is still loading or unavailable (and which voice stands in).
     func voiceSummary(short: Bool) -> String {
         let fallback = VoiceCatalog.voice(for: .english)?.name ?? "system default"
         let pt = VoiceCatalog.voice(for: .portuguese)?.name ?? "system default"
-        if short {
-            return "EN \(kokoro.map { "Kokoro \($0.voice)" } ?? fallback) · PT \(pt)"
+        let en: String
+        switch kokoroPhase {
+        case .off: en = short ? fallback : "\(fallback) (macOS)"
+        case .loading: en = "Kokoro loading… \(fallback) until ready"
+        case .ready: en = "Kokoro \(kokoro?.voice ?? "")" + (short ? "" : " (macOS fallback \(fallback))")
+        case .failed: en = "\(fallback) (Kokoro unavailable)"
         }
-        let en = kokoro.map { "Kokoro \($0.voice) (\($0.statusText); macOS fallback \(fallback))" } ?? "\(fallback) (macOS)"
-        return "English: \(en) · Português: \(pt) (macOS)"
+        return short ? "EN \(en) · PT \(pt)" : "English: \(en) · Português: \(pt) (macOS)"
     }
 
     private func confirmKokoro() -> Bool {
@@ -242,16 +409,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         scheduleRefresh()
     }
 
-    /// Speaks a short fixed sample with the voice now chosen for that language.
+    /// Speaks a short fixed sample with the voice now chosen for that language. While Kokoro is
+    /// loading, the English sample waits for it (instead of playing another voice).
     @objc func hearSample(_ sender: NSMenuItem) {
         guard !queue.muted, let choice = sender.representedObject as? BoxChoice else { NSSound.beep(); return }
         let lang: SpeechLanguage = choice.value == "pt" ? .portuguese : .english
+        let boxID = (choice.box ?? currentBox)?.number ?? 0
+        let wait = lang == .english && kokoroPhase == .loading
+        if wait { log.log("sample-waits-for-kokoro", [:]) }
         let text = lang == .english
             ? "Hello. This is the English voice for Skydive replies."
             : "Olá. Esta é a voz em português para as respostas do Skydive."
-        let boxID = (choice.box ?? currentBox)?.number ?? 0
-        queue.cancel(reason: "sample-replaced") { $0.owner == nil }
-        queue.enqueue(SpeechItem(id: queue.makeID(), boxID: boxID, text: text, language: lang, owner: nil))
+        let sample = SpeechItem(id: queue.makeID(), boxID: boxID, text: text, language: lang, owner: nil)
+        queue.requestSample(sample, waitForEngine: wait)
     }
 
     @objc func selectSpeed(_ sender: NSMenuItem) {
@@ -311,7 +481,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // With Kokoro on, the picked macOS English voice is only the fallback: shown as "–".
             item.state = !picked ? .off : (lang == .english && kokoro != nil ? .mixed : .on)
         case #selector(hearSample(_:)):
+            if (item.representedObject as? BoxChoice)?.value == "en" {
+                item.title = kokoroPhase == .loading ? "Hear English Sample (plays when Kokoro is ready)" : "Hear English Sample"
+            }
             return !queue.muted
+        case #selector(selectAutoNewReply(_:)):
+            item.state = abs(Pref.double("autoNewReplyAfter") - (item.representedObject as? Double ?? -1)) < 0.001 ? .on : .off
+        case #selector(newReplyCurrentBox(_:)), #selector(keepAsNoteCurrentBox(_:)):
+            return currentBox.map { !$0.isNote } ?? false
+        case #selector(closeAllNotes(_:)):
+            return boxes.contains { $0.isNote }
+        case #selector(returnToPreviousApp(_:)):
+            item.title = "Finish Reply and Return to " + (previousApp?.localizedName ?? "Previous App")
+        case #selector(toggleDiagnostics(_:)):
+            item.state = log.isWriting && options.logPath == nil ? .on : .off
+            item.title = item.state == .on
+                ? "Record Diagnostic Log (no reply text) — \(URL(fileURLWithPath: diagnosticsPath ?? "").lastPathComponent)"
+                : "Record Diagnostic Log (no reply text)"
+            return options.logPath == nil
+        case #selector(showBuildInfo(_:)):
+            if let newer = build.newerBuildOnDisk {
+                item.title = "⚠︎ Older build running — newer build from \(BuildInfo.describe(newer)): quit and reopen"
+            } else {
+                item.title = "Build: \(BuildInfo.describe(build.launchedDate))"
+            }
         case #selector(selectSpeed(_:)):
             item.state = abs(Pref.double("rate") - (item.representedObject as? Double ?? 0)) < 0.001 ? .on : .off
         case #selector(selectLanguage(_:)):
@@ -374,6 +567,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Mute This Box", #selector(toggleMuteBox(_:)), k ? "m" : "", [.command, .shift]),
             item("Mute All Boxes", #selector(toggleMuteAll(_:)), k ? "m" : "", [.command, .shift, .option]),
             item("Pause Speech", #selector(togglePause(_:)), k ? "p" : "", [.command, .shift]),
+            item("Finish Reply and Return to Previous App", #selector(returnToPreviousApp(_:)), k ? "\r" : "", [.command, .option]),
+        ]
+        if k {
+            // Same commands on the keypad Enter key (fn-Return on laptops), hidden from the menu.
+            items.append(hiddenShortcut(#selector(flushCurrentBox(_:)), enterKey, [.command]))
+            items.append(hiddenShortcut(#selector(returnToPreviousApp(_:)), enterKey, [.command, .option]))
+        }
+        items += [
+            item("Record Diagnostic Log (no reply text)", #selector(toggleDiagnostics(_:))),
             .separator(),
         ]
         if box == nil {
@@ -386,6 +588,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         items.append(item("Speak Partial Phrases During Typing Pauses", #selector(togglePref(_:)), rep: "speakDuringPauses"))
         items.append(item("Highlight Sentence Being Spoken", #selector(togglePref(_:)), rep: "highlight"))
         return items
+    }
+
+    /// The keypad Enter key (fn-Return on laptop keyboards).
+    private var enterKey: String { String(UnicodeScalar(UInt8(NSEnterCharacter))) }
+
+    /// A shortcut that works but isn't listed in the menu.
+    private func hiddenShortcut(_ action: Selector, _ key: String, _ mods: NSEvent.ModifierFlags) -> NSMenuItem {
+        let i = item("", action, key, mods)
+        i.isHidden = true
+        i.allowsKeyEquivalentWhenHidden = true
+        return i
     }
 
     private func info(_ title: String) -> NSMenuItem {
@@ -467,27 +680,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ]
     }
 
+    /// Reply handling: new reply, keep as note, earlier replies, automatic new reply.
+    private func replyItems(includeShortcuts: Bool) -> [NSMenuItem] {
+        let k = includeShortcuts
+        let autos: [(Double, String)] = [(0, "Off"), (5, "5 seconds"), (10, "10 seconds"), (30, "30 seconds"), (60, "1 minute")]
+        let newReply = item("New Reply (keeps this text in Earlier Replies)", #selector(newReplyCurrentBox(_:)), k ? "k" : "")
+        let note = item("Keep as Note (moves this text to a note behind the box)", #selector(keepAsNoteCurrentBox(_:)), k ? "k" : "", [.command, .shift])
+        return [
+            newReply,
+            note,
+            earlierRepliesItem(),
+            submenu("Start New Reply When Typing Resumes After", autos.map { a in item(a.1, #selector(selectAutoNewReply(_:)), rep: a.0) }),
+            item("Close All Notes", #selector(closeAllNotes(_:))),
+        ]
+    }
+
+    private func earlierRepliesItem() -> NSMenuItem {
+        let i = NSMenuItem(title: "Earlier Replies", action: nil, keyEquivalent: "")
+        let m = EarlierRepliesMenu(title: "Earlier Replies")
+        m.delegate = self
+        i.submenu = m
+        return i
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu is EarlierRepliesMenu else { return }
+        menu.removeAllItems()
+        if history.entries.isEmpty { menu.addItem(info("No earlier replies yet")); return }
+        menu.addItem(info("Choose one to open it as a note"))
+        for e in history.entries {
+            let time = DateFormatter.localizedString(from: e.date, dateStyle: .none, timeStyle: .short)
+            menu.addItem(item("\(time) — \(ReplyHistory.title(e.text))", #selector(openEarlierReply(_:)), rep: e.text))
+        }
+        menu.addItem(.separator())
+        menu.addItem(item("Forget Earlier Replies", #selector(forgetEarlierReplies(_:))))
+    }
+
     func makeBoxMenu(for box: BoxController) -> NSMenu {
         lastActiveBox = box
         let m = NSMenu()
-        m.addItem(item("Rename Box…", #selector(renameBox(_:))))
+        if !box.isNote {
+            replyItems(includeShortcuts: false).forEach(m.addItem)
+            m.addItem(item("Finish Reply and Return to Previous App", #selector(returnToPreviousApp(_:))))
+            m.addItem(.separator())
+        }
+        m.addItem(item("Rename…", #selector(renameBox(_:))))
         m.addItem(item("New Box", #selector(newBox(_:))))
         m.addItem(.separator())
         for i in layoutItems(includeShortcuts: false) { m.addItem(i) }
         m.addItem(item("Bigger Text", #selector(biggerText(_:))))
         m.addItem(item("Smaller Text", #selector(smallerText(_:))))
+        if !box.isNote {
+            m.addItem(.separator())
+            for i in speechItems(includeShortcuts: false, box: box) { m.addItem(i) }
+        }
         m.addItem(.separator())
-        for i in speechItems(includeShortcuts: false, box: box) { m.addItem(i) }
-        m.addItem(.separator())
-        m.addItem(item("Close Box", #selector(closeBox(_:))))
+        m.addItem(item(box.isNote ? "Close Note" : "Close Box", #selector(closeBox(_:))))
         return m
     }
 
-    private func buildMainMenu() {
+    func buildMainMenu() {
         let main = NSMenu()
 
         let appMenu = NSMenu()
         appMenu.addItem(item("About Skydive Companion", #selector(showAbout(_:))))
+        appMenu.addItem(buildInfoItem())
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "Hide Skydive Companion", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -517,7 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let find = NSMenuItem(title: "Find…", action: #selector(NSTextView.performFindPanelAction(_:)), keyEquivalent: "f")
         find.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
         edit.addItem(find)
-        edit.addItem(item("Clear Box", #selector(clearCurrentBox(_:)), "k"))
+        replyItems(includeShortcuts: true).forEach(edit.addItem)
         let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: ""); editItem.submenu = edit; main.addItem(editItem)
 
         let speech = NSMenu(title: "Speech")
@@ -562,7 +819,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         m.addItem(item("Pause Speech  (⌃⌥⌘P)", #selector(togglePause(_:))))
         m.addItem(.separator())
         m.addItem(submenu("Voice & Language", voiceItems(box: nil)))
+        m.addItem(earlierRepliesItem())
+        m.addItem(item("Close All Notes", #selector(closeAllNotes(_:))))
         m.addItem(.separator())
+        m.addItem(buildInfoItem())
         m.addItem(NSMenuItem(title: "Quit Skydive Companion", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
         return m
     }
@@ -641,3 +901,6 @@ final class BoxChoice: NSObject {
         self.box = box
     }
 }
+
+/// The Earlier Replies submenu, rebuilt each time it opens.
+final class EarlierRepliesMenu: NSMenu {}

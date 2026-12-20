@@ -16,7 +16,10 @@ public final class EventLog {
     public private(set) var events: [Event] = []
     public var keepInMemory = false
     public var echo = false
+    /// Replace reply text with its length when writing (diagnostic logs in normal use).
+    public var redactsText = false
     private var handle: FileHandle?
+    public var isWriting: Bool { handle != nil }
     public let t0 = ProcessInfo.processInfo.systemUptime
 
     public init() {}
@@ -29,11 +32,21 @@ public final class EventLog {
         handle = FileHandle(forWritingAtPath: path)
     }
 
+    public func close() {
+        try? handle?.close()
+        handle = nil
+    }
+
     public func log(_ kind: String, _ fields: [String: Any] = [:]) {
         let t = now
         if keepInMemory { events.append(Event(t: t, kind: kind, fields: fields)) }
         guard handle != nil || echo else { return }
         var obj = fields
+        if redactsText {
+            for (k, v) in obj where k == "text" || k == "title" {
+                if let s = v as? String { obj[k] = "<\(s.count) chars>" }
+            }
+        }
         obj["t"] = (t * 1000).rounded() / 1000
         obj["ev"] = kind
         guard JSONSerialization.isValidJSONObject(obj),

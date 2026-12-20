@@ -6,54 +6,47 @@ final class BoxPanel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
-final class HeaderView: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
-}
-
 enum Corner: String, CaseIterable { case topLeft = "Top Left", topRight = "Top Right", bottomLeft = "Bottom Left", bottomRight = "Bottom Right" }
 
-/// One floating, movable, resizable text box with its own speech tracker.
+/// One floating, movable, resizable text box with its own speech tracker. A box can also be a
+/// note: a muted box that keeps an earlier reply in the background ("Keep as Note").
 final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTextStorageDelegate, ReplyTrackerDelegate {
     let number: Int
     private(set) var name: String
+    let isNote: Bool
+    let createdAt = Date()
     let panel: BoxPanel
     let textView: CompanionTextView
     let scrollView: NSScrollView
     let tracker: ReplyTracker
     unowned let app: AppDelegate
 
-    private let header = HeaderView()
-    private let dot = NSView()
-    private let statusLabel = NSTextField(labelWithString: "Idle")
-    private let previewLabel = NSTextField(labelWithString: "")
-    private var stopButton: NSButton!
-    private var muteButton: NSButton!
-    private var pauseButton: NSButton!
-    private var clearButton: NSButton!
-    private var compactButton: NSButton!
-    private var moreButton: NSButton!
-    private var voiceButton: NSButton!
-    let headerHeight: CGFloat = 32
+    let header = BoxHeader()
+    private var highlightView: SpeechHighlightView!
+    var headerHeight: CGFloat { Theme.headerHeight }
 
     private(set) var compact = false
-    private var expandedContentHeight: CGFloat = 280
+    private var expandedContentHeight: CGFloat = 320
     private var restyleFrom: Int?
     private var uiScheduled = false
     private var idleTimer: Timer?
     private var theme: StyleTheme
     private var lastHighlight: NSRange?
+    /// A short message shown in the status capsule for a few seconds.
+    private var notice: (text: String, until: Date)?
     private(set) var inputPathUsed = ""
 
-    init(number: Int, app: AppDelegate, frame: NSRect?) {
+    init(number: Int, app: AppDelegate, frame: NSRect?, isNote: Bool = false, noteText: String? = nil) {
         self.number = number
-        self.name = "Box \(number)"
+        self.isNote = isNote
+        self.name = isNote ? "Note \(number)" : "Box \(number)"
         self.app = app
         theme = StyleTheme(size: CGFloat(Pref.double("fontSize")))
         tracker = ReplyTracker(boxID: number, queue: app.queue)
         tracker.languageMode = LanguageMode(rawValue: Pref.string("languageMode")) ?? .auto
 
         let rect = frame ?? NSRect(x: 0, y: 0, width: 480, height: 340)
-        panel = BoxPanel(contentRect: rect, styleMask: [.titled, .closable, .resizable, .miniaturizable],
+        panel = BoxPanel(contentRect: rect, styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         scrollView = NSScrollView()
         textView = CompanionTextView(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
@@ -61,18 +54,22 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
 
         tracker.delegate = self
         applyChunkerSettings()
+        if isNote { tracker.setMuted(true) } // a note is kept to read, never spoken
 
         panel.title = name
+        panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
-        panel.isMovableByWindowBackground = true
+        for b in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { panel.standardWindowButton(b)?.isHidden = true }
+        panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
         panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .textBackgroundColor
-        panel.contentMinSize = NSSize(width: 360, height: headerHeight)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.contentMinSize = NSSize(width: Theme.minContentWidth, height: Theme.headerHeight)
         panel.delegate = self
         applyWindowPrefs()
-        if frame == nil {
+        if frame == nil && !isNote {
             panel.setFrameAutosaveName("SkydiveCompanionBox\(number)")
             if !panel.setFrameUsingName("SkydiveCompanionBox\(number)") { placeDefault() }
         }
@@ -80,22 +77,32 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         buildHeader()
         buildTextView()
 
-        let content = NSView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(header)
-        content.addSubview(scrollView)
+        let content = Theme.makeBackground()
+        let hairline = NSBox()
+        hairline.boxType = .separator
+        for v in [header, hairline, scrollView] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: content.topAnchor),
             header.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: headerHeight),
-            scrollView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            header.heightAnchor.constraint(equalToConstant: Theme.headerHeight),
+            hairline.topAnchor.constraint(equalTo: header.bottomAnchor),
+            hairline.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            hairline.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            scrollView.topAnchor.constraint(equalTo: hairline.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
         panel.contentView = content
+
+        if let t = noteText, !t.isEmpty {
+            textView.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: t)
+            restyleAll()
+        }
         refreshUI()
     }
 
@@ -108,84 +115,24 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         panel.setFrame(f, display: false)
     }
 
-    private func makeButton(_ symbol: String, _ fallback: String, _ tip: String, _ action: Selector) -> NSButton {
-        let b: NSButton
-        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tip) {
-            b = NSButton(image: img, target: self, action: action)
-        } else {
-            b = NSButton(title: fallback, target: self, action: action)
-        }
-        b.isBordered = false
-        b.toolTip = tip
-        b.setAccessibilityLabel(tip)
-        b.contentTintColor = .secondaryLabelColor
-        b.translatesAutoresizingMaskIntoConstraints = false
-        b.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        b.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        return b
-    }
-
     private func buildHeader() {
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4.5
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.widthAnchor.constraint(equalToConstant: 9).isActive = true
-        dot.heightAnchor.constraint(equalToConstant: 9).isActive = true
-        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        previewLabel.font = .systemFont(ofSize: 13)
-        previewLabel.textColor = .labelColor
-        previewLabel.lineBreakMode = .byTruncatingTail
-        previewLabel.setContentHuggingPriority(.init(1), for: .horizontal)
-        previewLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-
-        stopButton = makeButton("stop.fill", "■", "Stop speaking and skip the rest of this reply (⌘.)", #selector(stopAction(_:)))
-        muteButton = makeButton("speaker.wave.2.fill", "Mute", "Mute this box (⇧⌘M)", #selector(muteAction(_:)))
-        pauseButton = makeButton("pause.fill", "Pause", "Pause / resume speech (⇧⌘P)", #selector(pauseAction(_:)))
-        clearButton = makeButton("eraser", "Clear", "Clear this box and stop its speech (⌘K)", #selector(clearAction(_:)))
-        compactButton = makeButton("rectangle.compress.vertical", "Compact", "Compact: shrink to a one-line strip (⇧⌘C)", #selector(compactAction(_:)))
-        moreButton = makeButton("ellipsis.circle", "…", "Box options", #selector(moreAction(_:)))
-        voiceButton = makeVoiceButton()
-
-        let stack = NSStackView(views: [dot, statusLabel, previewLabel, voiceButton, stopButton, muteButton, pauseButton, clearButton, compactButton, moreButton])
-        stack.orientation = .horizontal
-        stack.spacing = 6
-        stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 6)
-        stack.setCustomSpacing(10, after: previewLabel)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: header.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: header.bottomAnchor),
-        ])
-    }
-
-    /// Voice & language picker: a waveform icon plus the box's language (Auto / EN / PT).
-    private func makeVoiceButton() -> NSButton {
-        let b = NSButton(title: "Auto", target: self, action: #selector(voiceAction(_:)))
-        b.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Voice and language")
-        b.imagePosition = .imageLeading
-        b.imageHugsTitle = true
-        b.isBordered = false
-        b.font = .systemFont(ofSize: 11, weight: .semibold)
-        b.contentTintColor = .secondaryLabelColor
-        b.setAccessibilityLabel("Voice and language")
-        b.translatesAutoresizingMaskIntoConstraints = false
-        b.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        b.setContentHuggingPriority(.required, for: .horizontal)
-        b.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return b
+        let h = header
+        h.closeButton.target = self; h.closeButton.action = #selector(closeAction(_:))
+        h.voiceButton.target = self; h.voiceButton.action = #selector(voiceAction(_:))
+        h.pauseButton.target = self; h.pauseButton.action = #selector(pauseAction(_:))
+        h.stopButton.target = self; h.stopButton.action = #selector(stopAction(_:))
+        h.muteButton.target = self; h.muteButton.action = #selector(muteAction(_:))
+        h.newReplyButton.target = self; h.newReplyButton.action = #selector(newReplyAction(_:))
+        h.noteButton.target = self; h.noteButton.action = #selector(keepAsNoteAction(_:))
+        h.moreButton.target = self; h.moreButton.action = #selector(moreAction(_:))
+        h.onDoubleClick = { [weak self] in self?.compactAction(nil) }
+        h.setNoteMode(isNote)
     }
 
     private func buildTextView() {
         let tv = textView
         TextArea.configure(scrollView, tv)
-        tv.textContainerInset = NSSize(width: 14, height: 12)
+        tv.textContainerInset = Theme.textInset
         tv.drawsBackground = false
         tv.isRichText = false
         tv.importsGraphics = false
@@ -209,6 +156,9 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         tv.delegate = self
         tv.textStorage?.delegate = self
         tv.setAccessibilityLabel("\(name) reply text")
+        tv.onWillInsert = { [weak self] in self?.startNewReplyIfTypingResumed() ?? false }
+        highlightView = TextArea.installHighlight(in: tv)
+        highlightView.color = Theme.highlight
     }
 
     func applyChunkerSettings() {
@@ -304,60 +254,63 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         let q: SpeechQueue = app.queue
         let speaking = tracker.speakingSegment
         let queued = tracker.queuedCount
-        var color = NSColor.tertiaryLabelColor
-        var text = "Idle"
-        if tracker.muted {
-            color = .systemRed; text = "Muted"
+        var color = Theme.Status.idle
+        var text: String
+        if let n = notice, n.until > Date() {
+            color = Theme.Status.stopped; text = n.text
+        } else if isNote {
+            color = Theme.Status.note
+            text = "Note · " + DateFormatter.localizedString(from: createdAt, dateStyle: .none, timeStyle: .short)
+        } else if tracker.muted {
+            color = Theme.Status.muted; text = "Muted"
         } else if q.muted {
-            color = .systemRed; text = "All boxes muted"
+            color = Theme.Status.muted; text = "All boxes muted"
         } else if tracker.stoppedReply {
-            color = .systemOrange; text = "Stopped · skipping this reply"
+            color = Theme.Status.stopped; text = "Stopped · skipping this reply"
         } else if q.paused && (speaking != nil || queued > 0) {
-            color = .systemYellow; text = "Paused"
+            color = Theme.Status.paused; text = "Paused"
         } else if let s = speaking {
-            color = .systemGreen
+            color = Theme.Status.speaking
             text = "Speaking · \(app.voiceLabel(for: s.item))" + (queued > 0 ? " · \(queued) queued" : "")
         } else if queued > 0 {
-            color = .systemBlue; text = "Queued (\(queued))"
+            color = Theme.Status.queued; text = "Queued (\(queued))"
         } else if tracker.hasPendingText {
-            text = "Typing…"
+            color = Theme.Status.typing; text = "Typing…"
         } else {
-            text = "Idle · " + app.voiceSummary(short: true)
+            if app.kokoroPhase == .loading { color = Theme.Status.loading }
+            text = app.voiceSummary(short: true)
         }
-        dot.layer?.backgroundColor = color.cgColor
-        statusLabel.stringValue = text
-        statusLabel.toolTip = text
+        if !isNote && app.boxes.filter({ !$0.isNote }).count > 1 { text = "\(name) · " + text }
+        header.pill.set(text, color: color)
+
         if compact {
             let line = speaking?.item.text ?? lastLine()
-            previewLabel.stringValue = line
-            previewLabel.toolTip = line
-        } else {
-            previewLabel.stringValue = ""
+            header.previewLabel.stringValue = line
+            header.previewLabel.toolTip = line
         }
+        let h = header
         let active = speaking != nil || queued > 0
         if tracker.stoppedReply {
-            stopButton.image = NSImage(systemSymbolName: "play.circle", accessibilityDescription: "Resume")
-            stopButton.toolTip = "Resume speaking new text in this box"
-            stopButton.contentTintColor = .systemOrange
+            h.stopButton.setSymbol("play.circle", label: "Resume speaking new text in this box (⌘.)")
+            h.stopButton.contentTintColor = .systemOrange
         } else {
-            stopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop")
-            stopButton.toolTip = "Stop speaking and skip the rest of this reply (⌘.)"
-            stopButton.contentTintColor = active ? .systemRed : .secondaryLabelColor
+            h.stopButton.setSymbol("stop.fill", label: "Stop speaking and skip the rest of this reply (⌘.)")
+            h.stopButton.contentTintColor = active ? .systemRed : .secondaryLabelColor
         }
-        muteButton.image = NSImage(systemSymbolName: tracker.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", accessibilityDescription: "Mute")
-        muteButton.contentTintColor = tracker.muted ? .systemRed : .secondaryLabelColor
-        muteButton.toolTip = tracker.muted ? "Unmute this box (⇧⌘M)" : "Mute this box (⇧⌘M)"
-        pauseButton.image = NSImage(systemSymbolName: q.paused ? "play.fill" : "pause.fill", accessibilityDescription: "Pause")
-        pauseButton.contentTintColor = q.paused ? .systemYellow : .secondaryLabelColor
-        compactButton.image = NSImage(systemSymbolName: compact ? "rectangle.expand.vertical" : "rectangle.compress.vertical", accessibilityDescription: "Compact")
+        h.muteButton.setSymbol(tracker.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                               label: tracker.muted ? "Unmute this box (⇧⌘M)" : "Mute this box (⇧⌘M)")
+        h.muteButton.contentTintColor = tracker.muted ? .systemRed : .secondaryLabelColor
+        h.pauseButton.setSymbol(q.paused ? "play.fill" : "pause.fill", label: q.paused ? "Resume speech (⇧⌘P)" : "Pause speech (⇧⌘P)")
+        h.pauseButton.contentTintColor = q.paused ? .systemYellow : .secondaryLabelColor
         let langTitle: String
         switch tracker.languageMode {
         case .auto: langTitle = "Auto"
         case .english: langTitle = "EN"
         case .portuguese: langTitle = "PT"
         }
-        if voiceButton.title != langTitle { voiceButton.title = langTitle }
-        voiceButton.toolTip = "Voice & language for this box — \(app.voiceSummary(short: false)) · Language: \(tracker.languageMode.menuTitle)"
+        h.setVoiceTitle(langTitle)
+        h.voiceButton.toolTip = "Voice and language for this box — \(app.voiceSummary(short: false)) · Language: \(tracker.languageMode.menuTitle)"
+        h.voiceButton.contentTintColor = app.kokoroPhase == .loading ? Theme.Status.loading : .secondaryLabelColor
         updateHighlight()
     }
 
@@ -366,19 +319,25 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         return lines.last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
     }
 
-    /// Soft background behind the sentence being spoken (render-only; text is not changed).
+    /// Soft background behind the sentence being spoken (a view under the text; see TextArea).
     private func updateHighlight() {
         let range = Pref.bool("highlight") ? tracker.speakingSegment?.range : nil
         guard range != lastHighlight else { return }
         lastHighlight = range
-        guard let tlm = textView.textLayoutManager, let tcs = textView.textContentStorage else { return }
-        tlm.removeRenderingAttribute(.backgroundColor, for: tlm.documentRange)
-        guard let r = range, r.length > 0, NSMaxRange(r) <= (textView.string as NSString).length,
-              let st = tcs.location(tcs.documentRange.location, offsetBy: r.location),
-              let en = tcs.location(st, offsetBy: r.length),
-              let tr = NSTextRange(location: st, end: en) else { return }
-        tlm.addRenderingAttribute(.backgroundColor, value: NSColor.controlAccentColor.withAlphaComponent(0.16), for: tr)
+        highlightView.setRange(range)
+        app.log.log("highlight", ["box": number, "loc": range?.location ?? -1, "len": range?.length ?? 0,
+                                  "item": tracker.speakingSegment?.item.id ?? -1, "rects": highlightView.rects.count])
     }
+
+    /// Shows `text` in the status capsule for `seconds`.
+    func flashStatus(_ text: String, seconds: Double = 4) {
+        notice = (text, Date().addingTimeInterval(seconds))
+        refreshUI()
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 0.05) { [weak self] in self?.refreshUI() }
+    }
+
+    /// Where the highlight is drawn now (self-test).
+    var highlightRects: [NSRect] { highlightView.rects }
 
     // MARK: Actions
 
@@ -386,12 +345,20 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         if tracker.stoppedReply { tracker.releaseStop() } else { tracker.stopReply() }
     }
 
-    @objc func muteAction(_ sender: Any?) { tracker.setMuted(!tracker.muted) }
+    @objc func muteAction(_ sender: Any?) {
+        guard !isNote else { return }
+        tracker.setMuted(!tracker.muted)
+    }
     @objc func pauseAction(_ sender: Any?) { app.togglePause(sender) }
-    @objc func clearAction(_ sender: Any?) { clearText() }
+    @objc func clearAction(_ sender: Any?) { startNewReply(reason: "button") }
+    @objc func newReplyAction(_ sender: Any?) { startNewReply(reason: "button") }
+    @objc func keepAsNoteAction(_ sender: Any?) { keepAsNote() }
     @objc func compactAction(_ sender: Any?) { setCompact(!compact) }
     @objc func flushAction(_ sender: Any?) { tracker.flushNow() }
+    @objc func closeAction(_ sender: Any?) { panel.performClose(sender) }
 
+    /// Empties the box (stopping its speech) without keeping the text. Used by tests;
+    /// people use New Reply, which keeps the text in Earlier Replies.
     func clearText() {
         let full = NSRange(location: 0, length: (textView.string as NSString).length)
         guard full.length > 0 else { return }
@@ -401,6 +368,47 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         }
     }
 
+    /// New reply: keep the current text in Earlier Replies, then empty the box and stop its
+    /// speech. Nothing to select; nothing is lost.
+    func startNewReply(reason: String) {
+        let text = textView.string
+        guard !text.isEmpty else { return }
+        let kept = app.archive(text)
+        app.log.log("new-reply", ["box": number, "reason": reason, "kept": kept, "chars": (text as NSString).length])
+        clearText()
+        panel.makeFirstResponder(textView)
+    }
+
+    /// Opt-in: typing that resumes at the end of the box after a quiet period starts a new reply.
+    private func startNewReplyIfTypingResumed() -> Bool {
+        guard !isNote else { return false }
+        let len = (textView.string as NSString).length
+        let sel = textView.selectedRange()
+        guard sel.length == 0, NewReplyPolicy.startsNewReply(threshold: Pref.double("autoNewReplyAfter"),
+                                                             secondsSinceEdit: tracker.secondsSinceEdit, textLength: len,
+                                                             insertionAt: sel.location, composing: textView.hasMarkedText()) else { return false }
+        startNewReply(reason: "typing-resumed")
+        return true
+    }
+
+    /// Keep the top edge fixed when a compact panel supplies the note's position.
+    var noteFrame: NSRect {
+        let height = compact ? expandedContentHeight : panel.contentRect(forFrameRect: panel.frame).height
+        return Theme.noteFrame(anchor: panel.frame, contentHeight: height)
+    }
+
+    /// Keep as note: the text moves to a muted note box placed behind this one, and this box
+    /// starts fresh with the keyboard focus still here.
+    func keepAsNote() {
+        let text = textView.string
+        guard !isNote, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { NSSound.beep(); return }
+        app.archive(text)
+        app.newNote(text: text, behind: self)
+        app.log.log("keep-as-note", ["box": number, "chars": (text as NSString).length])
+        clearText()
+        panel.makeFirstResponder(textView)
+    }
+
     func setCompact(_ c: Bool) {
         guard c != compact else { return }
         var f = panel.frame
@@ -408,7 +416,8 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         if c { expandedContentHeight = contentRect.height }
         compact = c
         scrollView.isHidden = c
-        let newContent = NSRect(x: 0, y: 0, width: contentRect.width, height: c ? headerHeight : max(expandedContentHeight, 160))
+        header.showCompactPreview(c)
+        let newContent = NSRect(x: 0, y: 0, width: contentRect.width, height: c ? Theme.headerHeight : max(expandedContentHeight, 160))
         let newFrame = panel.frameRect(forContentRect: newContent)
         f.origin.y += f.height - newFrame.height // keep the top edge in place
         f.size.height = newFrame.height
@@ -440,6 +449,7 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         if a.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty {
             name = field.stringValue
             panel.title = name
+            refreshUI()
         }
     }
 
@@ -461,6 +471,12 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
     // MARK: Window
 
     func windowDidBecomeKey(_ notification: Notification) { app.lastActiveBox = self }
+
+    /// Double-clicking the top edge makes the box compact instead of zooming it.
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+        compactAction(nil)
+        return false
+    }
 
     func windowWillClose(_ notification: Notification) {
         idleTimer?.invalidate()

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="135" height="24" role="img" aria-label="status: prototype">
+  <title>status: prototype</title>
+  <rect width="135" height="24" rx="5" fill="#344054"/>
+  <path fill="#465a89" d="M55 0H130q5 0 5 5v14q0 5-5 5H55Z"/>
+  <g fill="white" font-family="Verdana, sans-serif" font-size="12" text-anchor="middle">
+    <text x="27.5" y="16">status</text>
+    <text x="95.0" y="16" font-weight="bold">prototype</text>
+  </g>
+</svg>
