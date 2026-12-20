@@ -24,7 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     var previousApp: NSRunningApplication? { focus.previous }
     /// The build this process was launched from (to notice when a newer build replaced it).
     let build = BuildInfo()
-    private var pendingSample: (lang: SpeechLanguage, boxID: Int)?
 
     enum KokoroPhase { case off, loading, ready, failed }
     var kokoroPhase: KokoroPhase {
@@ -129,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard kokoro != nil else { return }
         // Whatever Kokoro is playing is cut off; queued text moves to the macOS voice.
         queue.cancel(reason: "engine-changed") { $0.engineName == "Kokoro" }
+        queue.resolveSample(ready: false)
         kokoro?.shutdown()
         kokoro = nil
         queue.engines = [native, legacy]
@@ -153,9 +153,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func kokoroStateChanged() {
         log.log("kokoro-phase", ["phase": "\(kokoroPhase)"])
-        guard let p = pendingSample, kokoroPhase != .loading else { return }
-        pendingSample = nil
-        enqueueSample(p.lang, boxID: p.boxID)
+        guard kokoroPhase != .loading else { return }
+        queue.resolveSample(ready: kokoroPhase == .ready)
     }
 
     // MARK: Earlier replies and notes
@@ -168,7 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func newNote(text: String, behind box: BoxController) -> BoxController {
         boxCounter += 1
         let step = CGFloat(boxes.filter { $0.isNote }.count % 5 + 1) * 24
-        var f = box.panel.frame
+        var f = box.noteFrame
         f.origin.x -= step
         f.origin.y -= step
         let note = BoxController(number: boxCounter, app: self, frame: f, isNote: true, noteText: text)
@@ -416,20 +415,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard !queue.muted, let choice = sender.representedObject as? BoxChoice else { NSSound.beep(); return }
         let lang: SpeechLanguage = choice.value == "pt" ? .portuguese : .english
         let boxID = (choice.box ?? currentBox)?.number ?? 0
-        if lang == .english && kokoroPhase == .loading {
-            pendingSample = (lang, boxID)
-            log.log("sample-waits-for-kokoro", [:])
-            return
-        }
-        enqueueSample(lang, boxID: boxID)
-    }
-
-    private func enqueueSample(_ lang: SpeechLanguage, boxID: Int) {
+        let wait = lang == .english && kokoroPhase == .loading
+        if wait { log.log("sample-waits-for-kokoro", [:]) }
         let text = lang == .english
             ? "Hello. This is the English voice for Skydive replies."
             : "Olá. Esta é a voz em português para as respostas do Skydive."
-        queue.cancel(reason: "sample-replaced") { $0.owner == nil }
-        queue.enqueue(SpeechItem(id: queue.makeID(), boxID: boxID, text: text, language: lang, owner: nil))
+        let sample = SpeechItem(id: queue.makeID(), boxID: boxID, text: text, language: lang, owner: nil)
+        queue.requestSample(sample, waitForEngine: wait)
     }
 
     @objc func selectSpeed(_ sender: NSMenuItem) {

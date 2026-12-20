@@ -20,6 +20,11 @@ enum Theme {
     static let textInset = NSSize(width: 16, height: 12)
     static let defaultFontSize: CGFloat = 18
 
+    static func noteFrame(anchor: NSRect, contentHeight: CGFloat) -> NSRect {
+        let height = max(160, contentHeight)
+        return NSRect(x: anchor.minX, y: anchor.maxY - height, width: anchor.width, height: height)
+    }
+
     // Colors
     static var accent: NSColor { .controlAccentColor }
     static let highlightAlpha: CGFloat = 0.22

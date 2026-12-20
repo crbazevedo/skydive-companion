@@ -443,6 +443,112 @@ do {
           e.started == ["Box one speaks first.", "Box one again.", "Box two waits."], "\(e.started)")
 }
 
+// Delayed text must not be allowed to take priority back from a newer edit.
+for old in ["Old sentence. unfinished tail", "unfinished tail"] {
+    let (q, e, d) = makeWorld(boxes: 2)
+    d[0].type(old)
+    let heard = e.started
+    q.pause()
+    d[1].type("New. ")
+    d[0].pause(3)
+    q.resume()
+    e.finishAll()
+    check("old idle flush cannot replace new reply: \(old)",
+          e.started == heard + ["New."] && d[0].s as String == old, "\(e.started)")
+}
+do {
+    let (q, e, d) = makeWorld(boxes: 2)
+    d[0].type("Old sentence. unfinished tail")
+    q.pause()
+    d[1].type("New")
+    q.resume()
+    check("resume before new punctuation never resumes old audio", q.isIdle && e.stops == 1)
+    d[0].pause(3)
+    d[1].tracker.idleTick()
+    e.finishAll()
+    check("only new pending text survives resume", e.started == ["Old sentence.", "New"], "\(e.started)")
+}
+do {
+    let (q, e, d) = makeWorld()
+    d[0].type("First sentence. Second tpyo. ")
+    q.pause()
+    d[0].pause(4)
+    let firstID = q.current?.id
+    d[0].replace(d[0].s.range(of: "tpyo"), with: "typo")
+    check("editing a queued word after a pause keeps the paused sentence",
+          firstID != nil && q.current?.id == firstID && e.stops == 0 && q.pending.map(\.text) == ["Second typo."])
+    q.resume()
+    e.finishAll()
+    check("corrected sentence follows without restarting", e.started == ["First sentence.", "Second typo."])
+}
+do {
+    let (q, e, _) = makeWorld()
+    q.setMuted(true)
+    q.enqueue(SpeechItem(id: q.makeID(), boxID: 1, text: "Late sample.", language: .english, owner: nil))
+    q.setMuted(false)
+    check("mute rejects late audio even after unmute", e.started.isEmpty && q.isIdle)
+}
+
+do {
+    let (q, e, d) = makeWorld()
+    d[0].type("Old sentence. unfinished tail")
+    q.pause()
+    clockNow += 4 // a delayed idle timer has not yet run
+    d[0].type("New sentence. ")
+    q.resume()
+    e.finishAll()
+    check("same-box reply after gap skips the old tail",
+          e.started == ["Old sentence.", "New sentence."], "\(e.started)")
+}
+do {
+    let (q, e, d) = makeWorld(boxes: 2)
+    d[0].type("Keep speaking. ")
+    q.pause()
+    d[1].tracker.setMuted(true)
+    d[1].type("Silent note. ")
+    check("muted note cannot take priority", e.stops == 0 && q.current?.text == "Keep speaking.")
+}
+do {
+    let (q, e, d) = makeWorld(boxes: 2)
+    d[0].type("First. ")
+    q.pause()
+    d[1].type("Second")
+    d[0].type("Third. ")
+    d[1].pause(3)
+    q.resume()
+    e.finishAll()
+    check("switching back to an earlier box suppresses the intervening tail",
+          e.started == ["First.", "Third."], "\(e.started)")
+}
+
+// A sample waiting for Kokoro is cancellable before an engine starts.
+for action in ["ready", "stop-all", "mute-all", "close", "replace", "failure", "other box"] {
+    let (q, e, d) = makeWorld(boxes: 2)
+    func sample(_ language: SpeechLanguage, _ text: String) -> SpeechItem {
+        SpeechItem(id: q.makeID(), boxID: 1, text: text, language: language, owner: nil)
+    }
+    q.requestSample(sample(.english, "EN"), waitForEngine: true)
+    check("sample waits during loading (\(action))", q.isIdle && e.started.isEmpty)
+    var expected: [String] = []
+    switch action {
+    case "stop-all": q.cancelAll(reason: "stop-all")
+    case "mute-all": q.setMuted(true); q.setMuted(false)
+    case "close": d[0].tracker.reset(reason: "box-closed")
+    case "replace":
+        q.requestSample(sample(.portuguese, "PT"), waitForEngine: false)
+        expected = ["PT"]
+    case "failure": q.resolveSample(ready: false)
+    case "other box":
+        d[1].tracker.reset(reason: "box-closed")
+        expected = ["EN"]
+    default: expected = ["EN"]
+    }
+    q.resolveSample(ready: true)
+    q.resolveSample(ready: true)
+    e.finishAll()
+    check("deferred sample: \(action)", e.started == expected && e.stops == 0, "\(e.started)")
+}
+
 // MARK: Diagnostic log redaction
 do {
     let path = NSTemporaryDirectory() + "eventlog-redact-\(ProcessInfo.processInfo.processIdentifier).jsonl"

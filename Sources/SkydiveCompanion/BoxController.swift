@@ -391,6 +391,12 @@ final class BoxController: NSObject, NSWindowDelegate, NSTextViewDelegate, NSTex
         return true
     }
 
+    /// Keep the top edge fixed when a compact panel supplies the note's position.
+    var noteFrame: NSRect {
+        let height = compact ? expandedContentHeight : panel.contentRect(forFrameRect: panel.frame).height
+        return Theme.noteFrame(anchor: panel.frame, contentHeight: height)
+    }
+
     /// Keep as note: the text moves to a muted note box placed behind this one, and this box
     /// starts fresh with the keyboard focus still here.
     func keepAsNote() {

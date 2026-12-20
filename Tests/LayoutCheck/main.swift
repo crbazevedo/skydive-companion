@@ -211,5 +211,14 @@ for width in [Theme.minContentWidth, 600] {
           h.allButtons.filter { !$0.isHidden }.map { $0.accessibilityLabel() ?? "" } == ["Close box (⌘W)", "Box options"], "")
 }
 
+// Both Keep as Note and Earlier Replies use this geometry before the cascade offset.
+for (panelHeight, expanded, expected) in [(44, 320, 320), (44, 44, 160), (240, 240, 240)] {
+    let source = NSRect(x: 10, y: 100, width: 420, height: panelHeight)
+    let note = Theme.noteFrame(anchor: source, contentHeight: CGFloat(expanded))
+    check("note has readable space from a \(panelHeight) pt box",
+          note.height == CGFloat(expected) && note.height > Theme.headerHeight + 2 * Theme.textInset.height
+            && note.maxY == source.maxY && note.width == source.width, "\(note)")
+}
+
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

@@ -224,7 +224,12 @@ final class SelfTest {
               joined == text + " later.", "chunks: \(started(since: m))")
     }
 
+    nonisolated static func usedKokoroForBothSentences(_ engines: [String]) -> Bool {
+        engines == ["Kokoro", "Kokoro"]
+    }
+
     private func editQueued() async {
+        let expectsKokoro = app.kokoro != nil
         // When Kokoro is the chosen voice, wait for it, so the scenario covers its synthesis delay.
         if app.kokoroPhase == .loading { _ = await waitFor(30) { self.app.kokoroPhase != .loading } }
         let m = log.mark
@@ -245,7 +250,15 @@ final class SelfTest {
               got == [first, "Second has a typo."], "\(got)")
         check("edit-queued", "correction happened while the first sentence was audible and the typo was queued",
               firstSpeaking && typoPending && queuedBefore == 1, "typo pending=\(typoPending) first speaking=\(firstSpeaking) queued=\(queuedBefore)")
-        let engines = Set(events("start", since: m).compactMap { $0.string("engine") })
+        let starts = events("start", since: m).compactMap { $0.string("engine") }
+        let engines = Set(starts)
+        metrics["edit_queued_engines"] = starts
+        metrics["edit_queued_kokoro_requested"] = expectsKokoro
+        if expectsKokoro {
+            check("edit-queued", "both sentences started with the requested Kokoro engine",
+                  SelfTest.usedKokoroForBothSentences(starts),
+                  "engines=\(starts), phase=\(app.kokoroPhase)")
+        }
         log.log("edit-queued-engines", ["engines": engines.sorted().joined(separator: ","), "kokoro": "\(app.kokoroPhase)"])
         print("INFO  [edit-queued] voices used: \(engines.sorted().joined(separator: ", ")); Kokoro \(app.kokoroPhase)")
         let cancels = events("cancel", since: m).filter { $0.string("reason") == "edited" }

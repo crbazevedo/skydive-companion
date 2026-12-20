@@ -97,5 +97,11 @@ try! Data("two".utf8).write(to: tmp)
 check("rebuilt on disk while running → warning", b.newerBuildOnDisk != nil)
 try? FileManager.default.removeItem(at: tmp)
 
+check("Kokoro coverage requires both starts", SelfTest.usedKokoroForBothSentences(["Kokoro", "Kokoro"]))
+for starts in [[], ["macOS", "macOS"], ["Kokoro", "macOS"], ["Kokoro"]] {
+    check("missing or fallback speech cannot count as Kokoro: \(starts)",
+          !SelfTest.usedKokoroForBothSentences(starts))
+}
+
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

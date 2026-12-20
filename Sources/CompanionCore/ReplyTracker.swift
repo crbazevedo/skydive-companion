@@ -52,6 +52,7 @@ public final class ReplyTracker: SpeechItemOwner {
     public init(boxID: Int, queue: SpeechQueue) {
         self.boxID = boxID
         self.queue = queue
+        queue.register(self)
     }
 
     public var speakingSegment: Segment? { segments.first(where: { $0.speaking }) }
@@ -59,6 +60,14 @@ public final class ReplyTracker: SpeechItemOwner {
     var limit: Int { min(text.length, markedLocation ?? text.length) }
     public var hasPendingText: Bool { TextChunker.hasContent(text, committedEnd, limit) }
     public var secondsSinceEdit: TimeInterval { clock() - lastEditTime }
+
+    var replyKey: String { "\(boxID):\(replyNumber)" }
+
+    func skipPendingText() {
+        guard committedEnd < text.length else { return }
+        committedEnd = text.length
+        delegate?.trackerDidChange(self)
+    }
 
     // MARK: Edits
 
@@ -83,15 +92,20 @@ public final class ReplyTracker: SpeechItemOwner {
             stoppedReply = false
             log.log("stop-released", ["box": boxID, "why": "reply-gap"])
         }
-        if gap >= replyGap && segments.isEmpty && !replyEngines.isEmpty {
-            replyEngines.removeAll() // typing resumed after a pause with nothing left to say: a new reply
-            replyNumber += 1
-        } else if gap >= replyGap && queue.paused && !segments.isEmpty {
-            // Speech is paused and typing resumes after a pause: a new reply in this box. Its first
-            // chunk drops the older reply's pending audio (see SpeechQueue.enqueue).
-            replyEngines.removeAll()
-            replyNumber += 1
-            log.log("new-reply-while-paused", ["box": boxID])
+        let appended = oldLen == 0 && newLen > 0 && L + newLen == text.length
+        if appended && gap >= replyGap && (segments.isEmpty || queue.paused) {
+            if !replyEngines.isEmpty || !segments.isEmpty || (queue.paused && committedEnd < L) {
+                replyEngines.removeAll()
+                replyNumber += 1
+            }
+            if queue.paused && markedLocation == nil {
+                // Drop the previous tail, preserving the newly inserted range.
+                committedEnd = L
+            }
+        }
+        if queue.paused && appended && !muted && !stoppedReply && markedLocation == nil
+            && TextChunker.hasContent(text, L, limit) {
+            queue.prioritizePausedReply(self)
         }
 
         var rollback: Int?
@@ -206,7 +220,7 @@ public final class ReplyTracker: SpeechItemOwner {
         let lang = language(for: spoken, context: context)
         let item = SpeechItem(id: queue.makeID(), boxID: boxID, text: spoken, language: lang, owner: self)
         item.preferredEngine = replyEngines[lang]
-        item.replyKey = "\(boxID):\(replyNumber)"
+        item.replyKey = replyKey
         segments.append(Segment(item: item, range: ch.range, speaking: false))
         log.log("commit", ["box": boxID, "id": item.id, "reason": ch.reason, "text": spoken, "range": range, "lang": lang.rawValue])
         queue.enqueue(item)

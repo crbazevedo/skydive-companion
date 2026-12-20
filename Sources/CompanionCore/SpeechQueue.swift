@@ -60,6 +60,10 @@ public final class SpeechQueue: SpeechEngineSink {
     public var onChange: (() -> Void)?
     public let log: EventLog
     private var nextID = 1
+    private let trackers = NSHashTable<ReplyTracker>.weakObjects()
+    private var deferredSample: SpeechItem?
+
+    func register(_ tracker: ReplyTracker) { trackers.add(tracker) }
 
     public init(engines: [SpeechEngine], log: EventLog) {
         self.engines = engines
@@ -70,13 +74,38 @@ public final class SpeechQueue: SpeechEngineSink {
     public func makeID() -> Int { defer { nextID += 1 }; return nextID }
     public var isIdle: Bool { current == nil && pending.isEmpty }
 
-    public func enqueue(_ item: SpeechItem) {
-        // While paused, a new reply wins: older replies' pending audio is dropped (their text
-        // stays in their boxes), and the new reply waits for Resume.
-        if paused, !item.replyKey.isEmpty,
-           !(pending + (current.map { [$0] } ?? [])).contains(where: { $0.replyKey == item.replyKey }) {
-            let key = item.replyKey
+    /// Only new typing takes priority. An idle timer or a correction can never win it back.
+    func prioritizePausedReply(_ tracker: ReplyTracker) {
+        let key = tracker.replyKey
+        guard paused, !muted, current?.replyKey != key,
+              !pending.contains(where: { $0.replyKey == key }) else { return }
+        // Include boxes whose text has not reached the queue yet.
+        for other in trackers.allObjects where other !== tracker {
+            other.skipPendingText()
+        }
+        if current != nil || !pending.isEmpty {
             cancel(reason: "superseded-while-paused") { !$0.replyKey.isEmpty && $0.replyKey != key }
+        }
+    }
+
+    /// A loading sample stays outside playback but participates in the same cancellation
+    /// rules as queued audio (Stop, Mute, closing its box or requesting another sample).
+    public func requestSample(_ item: SpeechItem, waitForEngine: Bool) {
+        guard !muted else { return }
+        cancel(reason: "sample-replaced") { $0.owner == nil }
+        if waitForEngine { deferredSample = item } else { enqueue(item) }
+    }
+
+    public func resolveSample(ready: Bool) {
+        guard let item = deferredSample else { return }
+        deferredSample = nil
+        if ready { enqueue(item) }
+    }
+
+    public func enqueue(_ item: SpeechItem) {
+        guard !muted else {
+            item.owner?.speechItemCancelled(item)
+            return
         }
         pending.append(item)
         log.log("enqueue", ["id": item.id, "box": item.boxID, "queued": pending.count])
@@ -86,6 +115,7 @@ public final class SpeechQueue: SpeechEngineSink {
     }
 
     public func cancel(reason: String, where pred: (SpeechItem) -> Bool) {
+        if let sample = deferredSample, pred(sample) { deferredSample = nil }
         var removed: [SpeechItem] = []
         pending.removeAll { item in
             if pred(item) { removed.append(item); return true }
@@ -137,7 +167,7 @@ public final class SpeechQueue: SpeechEngineSink {
     }
 
     private func pump() {
-        guard current == nil, !paused, !pending.isEmpty else { return }
+        guard current == nil, !paused, !muted, !pending.isEmpty else { return }
         start(pending.removeFirst())
     }
 

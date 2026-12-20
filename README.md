@@ -1,87 +1,88 @@
-# Skydive Companion
+<p align="center">
+  <img src="docs/assets/SkydiveMark.svg" width="72" height="72" alt="Skydive">
+</p>
 
-A local macOS prototype that reads a reply aloud **while Skydive is still typing it**.
-Focus a floating box and type into it. The box displays Markdown-style text immediately
-and highlights each sentence or phrase as speech starts. You can also type into it yourself.
+<h1 align="center">Skydive Companion</h1>
 
-The handoff is manual. Companion receives keystrokes in the focused editor. It has no
-automatic access to Skydive drawings, the screen, or the conversation transcript.
+<p align="center">
+  <img src="docs/assets/status.svg" alt="Status: local prototype">
+  <a href="#verification"><img src="docs/assets/headless.svg" alt="Local headless checks: 164/164"></a>
+  <a href="#verification"><img src="docs/assets/in-app.svg" alt="Last full in-app run: 79/80"></a>
+</p>
 
-## Requirements and first launch
+**Hear a reply while Skydive is still typing it.** A floating macOS editor displays
+formatted text immediately and highlights each phrase as speech starts.
 
-- macOS 14 or later, the macOS SDK, Swift 5.9 or later with Swift Package Manager,
-  and the local build tools including `codesign`.
-- For the simplest setup, use macOS voices already available for your language.
-  The Swift package has no external package dependencies.
+The handoff is manual. Skydive focuses a box and types into it, or you can type
+yourself. Companion does not capture drawings, read the screen or import a chat transcript.
 
-From the repository root, with no other copy running, build and open the app:
+## Quick start
+
+You need **macOS 14+**, the macOS SDK, Swift 5.9+ with Swift Package Manager and
+`codesign`. Start with an installed macOS voice. The Swift package has no external
+package dependencies.
+
+From the repository root, with no other copy running:
 
 ```bash
 ./scripts/build.sh
 open "build/Skydive Companion.app"
 ```
 
-The script replaces the bundle in `build/` and attempts local ad-hoc signing.
-The app is not notarized. To build separately while another copy is running, use
-`APP_DIR=build-test ./scripts/build.sh`. This replaces only the bundle in `build-test/`.
-Opening an app with a copy already running may bring the existing copy forward.
-Check **Build** in the app menu to identify the running version.
+The script replaces the bundle in `build/` and attempts ad-hoc signing. This prototype
+is not notarized. To keep an existing bundle intact, build separately with
+`APP_DIR=build-test ./scripts/build.sh`. Opening a second copy may bring the running
+one forward. Check **Build** in the app menu.
 
-## Try a reply
+## Try it
 
-1. Click inside a box. Type a sentence, a space, then another sentence. The first can
-   start playing before you finish the second. Press **⌘ Return** to flush pending text.
-2. Use **Voice & Language** in the header to select Auto, English or Português,
-   choose a voice, adjust speed or hear a sample.
-3. Press **⇧⌘P** to pause or resume. **⌘.** stops the current box's reply and skips
-   its remaining speech. **⇧⌘M** mutes that box.
-4. Use **⌘K** for a new reply. The previous text stays in Earlier Replies.
-   **⇧⌘K** (the pin) keeps a silent note behind the box. Move the box to see it.
-5. **⌥⌘ Return** flushes pending text and asks macOS to return focus to the previous app.
+Click inside a box. Type a sentence, a space and the next sentence. The first can
+start playing before you finish the second. Drag the header to move the box.
 
-## Voices and local dependencies
-
-| Option | What it needs |
+| Action | Shortcut |
 |---|---|
-| macOS voices (default) | An available system voice. The development Mac used Samantha for English. |
-| Faber (pt-BR) | Piper's voice extension must expose Faber to macOS. It is preferred when available. |
-| Kokoro-82M (optional, English) | A pre-existing Python environment with `kokoro`, NumPy, SoundFile and their dependencies, plus locally cached model weights and a voice such as `af_heart`. |
+| Speak the remaining text now | ⌘ Return |
+| Pause or resume all boxes | ⇧⌘P |
+| Stop and skip the rest of this reply | ⌘. |
+| Mute this box | ⇧⌘M |
+| Start a new reply and keep the previous text in Earlier Replies | ⌘K |
+| Keep a silent note behind the box, then start fresh | ⇧⌘K or the pin |
+| Speak pending text and request focus back in the previous app | ⌥⌘ Return |
 
-The [default Python path](Sources/SkydiveCompanion/Settings.swift) is
+## Voices
+
+Open **Voice & Language** in the header to choose Auto, English or Português,
+adjust speed and hear a sample.
+
+| Option | Requirements |
+|---|---|
+| macOS voices · default | A system voice for the selected language. The development Mac used Samantha for English. |
+| Faber · Brazilian Portuguese | Piper must expose Faber to macOS. Companion prefers it when available. |
+| Kokoro-82M · optional English | A Python environment with `kokoro`, NumPy, SoundFile and their dependencies, plus cached weights and a voice such as `af_heart`. |
+
+The [Python helper](Resources/kokoro_helper.py) runs offline and creates temporary WAV files.
+The [default interpreter](Sources/SkydiveCompanion/Settings.swift) is
 `~/Documents/Skydive/kokoro-tts-test/bin/python3`. The [voice catalog](Sources/SkydiveCompanion/VoiceCatalog.swift)
-looks under `~/.cache/huggingface/hub/models--hexgrad--Kokoro-82M/snapshots/`.
-The [Python helper](Resources/kokoro_helper.py) runs offline and produces temporary WAV files.
-The repository includes no voice models, Python environment or Piper installation.
-During Kokoro startup, replies can use a macOS voice. A requested English sample waits for Kokoro.
-Kokoro took about 8–12 seconds to load in earlier runs and 49 seconds in one run under heavy load.
+checks `~/.cache/huggingface/hub/models--hexgrad--Kokoro-82M/snapshots/`.
+Piper, Python environments and models are separate from this repository.
 
-## Behavior and limits
+Kokoro took 8–12 seconds to start in earlier runs and 49 seconds under heavy load.
+During startup, replies can use a macOS voice. An English sample waits for Kokoro.
 
-- The box needs keyboard focus. macOS can decline a request to return focus.
-- All boxes share one speech queue and one pause state. A new reply during a pause
-  replaces older pending audio, keeps the old text and waits for Resume.
-- Editing queued text can replace it before playback. Audio already heard cannot be undone.
-- Language detection and highlighting work by chunk. Short or mixed-language text can
-  be misclassified. Select a fixed language if needed.
-- Earlier Replies keeps up to 30 entries in memory until quit. Optional diagnostic logs
-  record timing and state with reply text replaced by its length.
+## What to expect
+
+- Keep the editor focused while typing. macOS may decline a request to return focus.
+- All boxes share one speech queue. A new reply during pause replaces older pending
+  audio, preserves the text and waits for Resume.
+- Corrections can replace queued speech. Audio already heard cannot be undone.
+- Highlighting and language detection work by phrase. Short or mixed-language phrases
+  may need a fixed language.
+- Earlier Replies keeps up to 30 entries in memory until quit. Optional diagnostics
+  record timings and state with reply text replaced by its length.
 
 ## Verification
 
-Recorded on the development Mac on 19 December 2026:
-
-| Check | Observed result |
-|---|---|
-| Headless checks | 72/72 logic, 45/45 layout and 15/15 menu and focus checks. Focus activation is simulated. |
-| Last full in-app run | 79/80. The queued-edit check sampled the state before Kokoro started speaking. The typo was cancelled correctly. |
-| Revised `edit-queued`, run separately | 3/3 with Samantha and 3/3 with Kokoro. |
-| `kokoro-wait`, separate cold-start scenario | 7/7, including the loading indicator and deferred English sample. |
-| Manual use | Faber, bilingual highlighting, priority after pause and return to Finder worked in the recorded session. The pin's effect was inconclusive by hand. |
-
-The full suite has not been rerun since the timing fix. The separate runs do not
-establish a new full-suite score. [Detailed controls, speech rules and historical test notes](docs/reference.md).
-
-Run the logic, layout and menu checks without launching the Companion:
+The badges show recorded results, not live CI. Run the local checks from the repository root:
 
 ```bash
 swift run -c release CompanionChecks
@@ -89,36 +90,36 @@ swift run -c release CompanionChecks
 ./scripts/menucheck.sh
 ```
 
-The in-app self-test opens windows, types sample text and plays audio. Run it only
-with explicit approval, separately from normal use. For a separate bundle that still shares the app’s preferences:
+| Local check | Passed | Coverage |
+|---|---:|---|
+| Logic | 96/96 | Simulated speech, delayed text, pause, edits and sample cancellation |
+| Layout | 48/48 | Wrapping, highlight, header and note geometry |
+| Menu and test logic | 20/20 | Shortcuts, simulated focus return and Kokoro coverage checks |
 
-```bash
-APP_DIR=build-test ./scripts/build.sh
-"build-test/Skydive Companion.app/Contents/MacOS/SkydiveCompanion" --selftest all --volume 0.05
-```
+**Last full in-app run (19 December 2026) · 79/80.** The queued-edit check sampled
+the state before speech started. The typo was cancelled correctly. After the timing
+fix, the isolated scenario passed 3/3 with Samantha and 3/3 with Kokoro. The separate
+Kokoro startup scenario passed 7/7. These results predate the latest local changes.
 
-## Development workflow
+**Still pending:** rerun the full suite with approval and verify the pin by hand
+from both expanded and compact boxes. Move the original box aside and check that the
+note is readable and silent. The in-app suite opens windows, types and plays audio.
+A separate build still shares preferences with the installed copy.
 
-- `main` holds the last version that passed the self-test in the real app.
-- Each round of changes goes on its own branch with a pull request. It is merged only after it
-  passes the logic checks, the headless check and an authorized in-app self-test, and the user
-  approves.
-- No releases, and the repository stays private until a version is satisfactory.
-- Never commit `.build/`, `build/`, `build-test/`, logs, Python environments or downloaded models (see
-  `.gitignore`).
+[Detailed controls, speech rules and test history](docs/reference.md)
 
-## Project layout
+## Development
 
-- `Sources/CompanionCore/` chunking (`TextChunker`), per-box edit tracking (`ReplyTracker`), the shared
-  queue and engine protocol (`SpeechQueue`), speech text cleanup and language guess (`SpeechText`),
-  Earlier Replies and the new-reply rule (`ReplyHistory`), event log.
-- `Sources/SkydiveCompanion/` the AppKit app: boxes and notes (`BoxController`), the header
-  (`BoxHeader`), design tokens (`Theme`), the wrapping text area and speech highlight (`TextArea`),
-  live Markdown styling,
-  engines (`Engines.swift`), voice selection, menus and global shortcuts (`AppDelegate`), the self-test.
-- `Sources/CompanionChecks/` deterministic logic checks with a fake engine and clock.
-- `Tests/LayoutCheck/` headless check of the text area, highlight and header, run by `scripts/layoutcheck.sh`.
-- `Tests/MenuCheck/` headless check of the real main menu's shortcuts and of focus return
-  (`FocusReturn.swift`), run by `scripts/menucheck.sh`.
-- `Resources/kokoro_helper.py` the Kokoro bridge (JSON lines over stdin/stdout).
-- `scripts/build.sh` builds `build/Skydive Companion.app`.
+[CompanionCore](Sources/CompanionCore) tracks edits, segments text and schedules
+speech. [SkydiveCompanion](Sources/SkydiveCompanion) contains the AppKit interface,
+voice engines and in-app test scenarios.
+
+Keep changes on a review branch. Merge only after headless checks, an authorized
+in-app run and owner approval. Keep the repository private during testing.
+Exclude builds, logs, environments and models as listed in [.gitignore](.gitignore).
+
+---
+
+Independent companion project. The [Skydive mark](docs/assets/SkydiveMark.svg)
+comes from OpenAI’s Skydive app bundled with ChatGPT for macOS
+(`Skydive_Skydive.bundle/Contents/Resources/SkydiveMark.svg`).
