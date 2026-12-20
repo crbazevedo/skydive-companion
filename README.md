@@ -14,6 +14,16 @@
 and type directly into it. Companion highlights each spoken phrase. It never captures the
 screen, drawings or chat transcript.
 
+## Companion in action
+
+### Lichess · Demonstrating the move c3 (1:42)
+
+https://github.com/user-attachments/assets/3f36a89f-9b5b-472a-9668-9649c53514c4
+
+### Gemini · A short demo
+
+https://github.com/user-attachments/assets/f650660a-3393-4082-8e49-8d6e0539dc9e
+
 ## Quick start
 
 On **macOS 14+**, use Swift 5.9+, Swift Package Manager, the macOS SDK, `codesign`
